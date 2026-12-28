@@ -571,6 +571,10 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
             local_id,
             user_name,
         } => {
+            log_info(
+                "airprintd",
+                &format!("cancel_job local_id={local_id} user={user_name}"),
+            );
             let lookup = state.jobs.lock().ok().and_then(|g| {
                 g.iter()
                     .find(|j| j.record.local_id == local_id)
@@ -580,6 +584,10 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                 Some((jid, target)) => match state.resolve_endpoint(&target, false) {
                     Ok((ipp, _)) => match ipp.cancel_job(jid, &user_name) {
                         Ok(()) => {
+                            log_info(
+                                "airprintd",
+                                &format!("cancel_job OK: local_id={local_id} remote_id={jid}"),
+                            );
                             if let Ok(mut g) = state.jobs.lock()
                                 && let Some(entry) =
                                     g.iter_mut().find(|j| j.record.local_id == local_id)
@@ -588,13 +596,45 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                             }
                             AirPrintResponse::Ok
                         }
-                        Err(message) => AirPrintResponse::Error { message },
+                        Err(message) => {
+                            log_warn(
+                                "airprintd",
+                                &format!("cancel_job failed for remote_id={jid}: {message}"),
+                            );
+                            // If the job already completed/stopped on the printer (e.g. IPP 0x0404),
+                            // refresh its live state so the UI clears the stale active status.
+                            if let Ok(st) = ipp.get_job_attributes(jid, &user_name)
+                                && let Ok(mut g) = state.jobs.lock()
+                                && let Some(entry) =
+                                    g.iter_mut().find(|j| j.record.local_id == local_id)
+                            {
+                                entry.record.state = match st.state {
+                                    3 | 4 => "pending".into(),
+                                    5 | 6 => "processing".into(),
+                                    7 => "canceled".into(),
+                                    8 => "aborted".into(),
+                                    9 => "completed".into(),
+                                    _ => entry.record.state.clone(),
+                                };
+                                entry.record.detail = st.state_reasons.join(", ");
+                            }
+                            AirPrintResponse::Error { message }
+                        }
                     },
-                    Err(message) => AirPrintResponse::Error { message },
+                    Err(message) => {
+                        log_error("airprintd", &format!("cancel_job resolve error: {message}"));
+                        AirPrintResponse::Error { message }
+                    }
                 },
-                None => AirPrintResponse::Error {
-                    message: "job not found or has no remote job-id".into(),
-                },
+                None => {
+                    log_warn(
+                        "airprintd",
+                        &format!("cancel_job: local_id={local_id} not found"),
+                    );
+                    AirPrintResponse::Error {
+                        message: "job not found or already cleared".into(),
+                    }
+                }
             };
             let _ = write_frame(&mut stream, &resp);
         }

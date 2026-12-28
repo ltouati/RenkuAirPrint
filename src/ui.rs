@@ -633,7 +633,18 @@ impl AirPrintView {
         cx.notify();
     }
 
+    fn refresh_jobs(&mut self) {
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            if let Ok(jobs) = client.list_jobs() {
+                let _ = tx.send(BgEvent::JobsLoaded(jobs));
+            }
+        });
+    }
+
     fn cancel_print_job(&mut self, local_id: u64, cx: &mut Context<Self>) {
+        log_info("ui", &format!("user clicked Cancel for job #{local_id}"));
         let tx = self.tx.clone();
         let client = self.client.clone();
         let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
@@ -641,8 +652,15 @@ impl AirPrintView {
         std::thread::spawn(move || match client.cancel_job(local_id, &user) {
             Ok(()) => {
                 let _ = tx.send(BgEvent::JobCanceled { local_id });
+                if let Ok(jobs) = client.list_jobs() {
+                    let _ = tx.send(BgEvent::JobsLoaded(jobs));
+                }
             }
             Err(e) => {
+                log_error("ui", &format!("cancel job #{local_id} failed: {e}"));
+                if let Ok(jobs) = client.list_jobs() {
+                    let _ = tx.send(BgEvent::JobsLoaded(jobs));
+                }
                 let _ = tx.send(BgEvent::StatusError(format!("{err_prefix}: {e}")));
             }
         });
@@ -790,6 +808,7 @@ impl Render for AirPrintView {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.active_tab = AirPrintTab::Queue;
+                                        this.refresh_jobs();
                                         cx.notify();
                                     }),
                                 )
