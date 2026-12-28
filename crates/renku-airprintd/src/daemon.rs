@@ -30,11 +30,26 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT_CLIENTS: usize = 16;
 const MAX_JOB_HISTORY: usize = 64;
 const MAX_TRUST_PINS: usize = 128;
+const DEFAULT_IPP_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_JOB_IPP_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_JOBS_TOTAL_BUDGET: Duration = Duration::from_secs(4);
+const CANCEL_JOB_IPP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn ipp_job_state_label(state: i32) -> &'static str {
+    match state {
+        3 | 4 => "pending",
+        5 | 6 => "processing",
+        7 => "canceled",
+        8 => "aborted",
+        9 => "completed",
+        _ => "submitted",
+    }
+}
 
 struct ClientSlotGuard {
     counter: Arc<AtomicUsize>,
@@ -67,6 +82,7 @@ impl AirPrintDaemonHandle {
 struct JobEntry {
     record: JobRecord,
     target: PrinterTarget,
+    user_name: String,
 }
 
 struct SharedState {
@@ -136,10 +152,21 @@ impl SharedState {
         target: &PrinterTarget,
         allow_first_use_tls: bool,
     ) -> Result<(IppClient, bool), String> {
+        self.resolve_endpoint_with_timeout(target, allow_first_use_tls, DEFAULT_IPP_TIMEOUT, false)
+    }
+
+    fn resolve_endpoint_with_timeout(
+        &self,
+        target: &PrinterTarget,
+        allow_first_use_tls: bool,
+        timeout: Duration,
+        skip_mdns: bool,
+    ) -> Result<(IppClient, bool), String> {
         let resource_path = validate_target(target, self.allow_loopback)?;
 
         let mut ip = target.ip;
-        if let Some(inst) = &target.instance_name
+        if !skip_mdns
+            && let Some(inst) = &target.instance_name
             && !inst.is_empty()
         {
             let mdns = MdnsClient::default();
@@ -181,17 +208,18 @@ impl SharedState {
             resource_path,
             use_tls: target.use_tls,
             tls_policy,
-            timeout: Duration::from_secs(15),
+            timeout,
             allow_loopback: self.allow_loopback,
         };
         Ok((IppClient::new(endpoint, target.ipp_uri()), is_pinned))
     }
 
-    fn record_job(&self, job: JobRecord, target: PrinterTarget) {
+    fn record_job(&self, job: JobRecord, target: PrinterTarget, user_name: String) {
         if let Ok(mut list) = self.jobs.lock() {
             list.push(JobEntry {
                 record: job,
                 target,
+                user_name,
             });
             if list.len() > MAX_JOB_HISTORY {
                 let excess = list.len() - MAX_JOB_HISTORY;
@@ -525,36 +553,42 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
             let _ = write_frame(&mut stream, &resp);
         }
         AirPrintRequest::ListJobs => {
-            // Refresh active jobs from their printers so the Queue tab reflects live status.
-            let active: Vec<(u64, i32, PrinterTarget)> = state
+            // Refresh active jobs from their printers with a tight per-job timeout and
+            // overall budget so an offline printer never stalls ListJobs past IPC timeout.
+            let active: Vec<(u64, i32, PrinterTarget, String)> = state
                 .jobs
                 .lock()
                 .map(|g| {
                     g.iter()
-                        .filter(|e| {
-                            matches!(e.record.state.as_str(), "pending" | "processing" | "submitted")
-                        })
+                        .filter(|e| e.record.is_active())
                         .filter_map(|e| {
-                            e.record
-                                .remote_job_id
-                                .map(|jid| (e.record.local_id, jid, e.target.clone()))
+                            e.record.remote_job_id.map(|jid| {
+                                (
+                                    e.record.local_id,
+                                    jid,
+                                    e.target.clone(),
+                                    e.user_name.clone(),
+                                )
+                            })
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-            for (local_id, remote_id, target) in active {
-                if let Ok((ipp, _)) = state.resolve_endpoint(&target, false) {
-                    match ipp.get_job_attributes(remote_id, &user) {
+            let poll_start = Instant::now();
+            for (local_id, remote_id, target, user_name) in active {
+                if poll_start.elapsed() >= POLL_JOBS_TOTAL_BUDGET {
+                    log_warn("airprintd", "list_jobs poll budget exceeded; returning cached states");
+                    break;
+                }
+                if let Ok((ipp, _)) = state.resolve_endpoint_with_timeout(
+                    &target,
+                    false,
+                    POLL_JOB_IPP_TIMEOUT,
+                    true,
+                ) {
+                    match ipp.get_job_attributes(remote_id, &user_name) {
                         Ok(st) => {
-                            let next_state = match st.state {
-                                3 | 4 => "pending",
-                                5 | 6 => "processing",
-                                7 => "canceled",
-                                8 => "aborted",
-                                9 => "completed",
-                                _ => "submitted",
-                            };
+                            let next_state = ipp_job_state_label(st.state);
                             if let Ok(mut g) = state.jobs.lock()
                                 && let Some(entry) =
                                     g.iter_mut().find(|e| e.record.local_id == local_id)
@@ -590,12 +624,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
         }
         AirPrintRequest::ClearCompletedJobs => {
             if let Ok(mut g) = state.jobs.lock() {
-                g.retain(|e| {
-                    matches!(
-                        e.record.state.as_str(),
-                        "pending" | "processing" | "submitted"
-                    )
-                });
+                g.retain(|e| e.record.is_active());
             }
             let _ = write_frame(&mut stream, &AirPrintResponse::Ok);
         }
@@ -613,7 +642,12 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                     .and_then(|j| j.record.remote_job_id.map(|jid| (jid, j.target.clone())))
             });
             let resp = match lookup {
-                Some((jid, target)) => match state.resolve_endpoint(&target, false) {
+                Some((jid, target)) => match state.resolve_endpoint_with_timeout(
+                    &target,
+                    false,
+                    CANCEL_JOB_IPP_TIMEOUT,
+                    false,
+                ) {
                     Ok((ipp, _)) => match ipp.cancel_job(jid, &user_name) {
                         Ok(()) => {
                             log_info(
@@ -640,14 +674,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                                 && let Some(entry) =
                                     g.iter_mut().find(|j| j.record.local_id == local_id)
                             {
-                                entry.record.state = match st.state {
-                                    3 | 4 => "pending".into(),
-                                    5 | 6 => "processing".into(),
-                                    7 => "canceled".into(),
-                                    8 => "aborted".into(),
-                                    9 => "completed".into(),
-                                    _ => entry.record.state.clone(),
-                                };
+                                entry.record.state = ipp_job_state_label(st.state).into();
                                 entry.record.detail = st.state_reasons.join(", ");
                             }
                             AirPrintResponse::Error { message }
@@ -941,14 +968,7 @@ fn handle_submit_raster_job(
                 job_name: ticket.job_name,
                 pages: page_count,
                 document_format: format.mime_type().into(),
-                state: match status.state {
-                    3 | 4 => "pending".into(),
-                    5 | 6 => "processing".into(),
-                    7 => "canceled".into(),
-                    8 => "aborted".into(),
-                    9 => "completed".into(),
-                    _ => "submitted".into(),
-                },
+                state: ipp_job_state_label(status.state).into(),
                 detail: status.state_reasons.join(", "),
             };
             log_info(
@@ -958,7 +978,7 @@ fn handle_submit_raster_job(
                     job.local_id, job.remote_job_id, job.printer_name, job.state
                 ),
             );
-            state.record_job(job.clone(), target);
+            state.record_job(job.clone(), target, ticket.user_name);
             let _ = write_frame(stream, &AirPrintResponse::JobSubmitted { job });
         }
         Err(message) => {
@@ -976,8 +996,43 @@ fn handle_submit_raster_job(
                 state: "failed".into(),
                 detail: message.clone(),
             };
-            state.record_job(job, target);
+            state.record_job(job, target, ticket.user_name);
             let _ = write_frame(stream, &AirPrintResponse::Error { message });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_ipp_job_states_and_active_predicates_consistently() {
+        assert_eq!(ipp_job_state_label(3), "pending");
+        assert_eq!(ipp_job_state_label(4), "pending");
+        assert_eq!(ipp_job_state_label(5), "processing");
+        assert_eq!(ipp_job_state_label(6), "processing");
+        assert_eq!(ipp_job_state_label(7), "canceled");
+        assert_eq!(ipp_job_state_label(8), "aborted");
+        assert_eq!(ipp_job_state_label(9), "completed");
+        assert_eq!(ipp_job_state_label(99), "submitted");
+
+        let make = |state: &str| JobRecord {
+            local_id: 1,
+            remote_job_id: Some(1),
+            printer_name: "HP".into(),
+            job_name: "Doc".into(),
+            pages: 1,
+            document_format: "image/urf".into(),
+            state: state.into(),
+            detail: String::new(),
+        };
+        assert!(make("pending").is_active());
+        assert!(make("processing").is_active());
+        assert!(make("submitted").is_active());
+        assert!(!make("completed").is_active());
+        assert!(!make("canceled").is_active());
+        assert!(!make("aborted").is_active());
+        assert!(!make("failed").is_active());
     }
 }

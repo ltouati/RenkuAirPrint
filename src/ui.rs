@@ -72,6 +72,7 @@ enum BgEvent {
     Discovered(Vec<DiscoveredPrinter>),
     SavedLoaded(Vec<SavedPrinter>),
     JobsLoaded(Vec<JobRecord>),
+    JobsPollFailed,
     ProbeFinished {
         printer: Box<DiscoveredPrinter>,
         result: Box<ProbeOutcome>,
@@ -375,6 +376,11 @@ impl AirPrintView {
                     self.polling_jobs = false;
                     self.jobs = list;
                 }
+                BgEvent::JobsPollFailed => {
+                    // Preserve existing queue items on transient IPC error so active
+                    // jobs do not disappear and auto-polling continues.
+                    self.polling_jobs = false;
+                }
                 BgEvent::ProbeFinished { printer, result } => match *result {
                     Ok((caps, Some(fp), false)) if printer.use_tls => {
                         self.pending_tls = Some(PendingTlsApproval {
@@ -650,10 +656,7 @@ impl AirPrintView {
     }
 
     fn active_job_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(j.state.as_str(), "pending" | "processing" | "submitted"))
-            .count()
+        self.jobs.iter().filter(|j| j.is_active()).count()
     }
 
     fn refresh_jobs(&mut self) {
@@ -664,23 +667,32 @@ impl AirPrintView {
         self.last_job_poll = Instant::now();
         let tx = self.tx.clone();
         let client = self.client.clone();
-        std::thread::spawn(move || {
-            let jobs = client.list_jobs().unwrap_or_default();
-            let _ = tx.send(BgEvent::JobsLoaded(jobs));
+        std::thread::spawn(move || match client.list_jobs() {
+            Ok(jobs) => {
+                let _ = tx.send(BgEvent::JobsLoaded(jobs));
+            }
+            Err(e) => {
+                log_error("ui", &format!("queue refresh failed: {e}"));
+                let _ = tx.send(BgEvent::JobsPollFailed);
+            }
         });
     }
 
     fn clear_completed_jobs(&mut self, cx: &mut Context<Self>) {
         let tx = self.tx.clone();
         let client = self.client.clone();
-        std::thread::spawn(move || {
-            let _ = client.clear_completed_jobs();
-            if let Ok(jobs) = client.list_jobs() {
-                let _ = tx.send(BgEvent::JobsLoaded(jobs));
+        std::thread::spawn(move || match client.clear_completed_jobs() {
+            Ok(()) => {
+                if let Ok(jobs) = client.list_jobs() {
+                    let _ = tx.send(BgEvent::JobsLoaded(jobs));
+                }
+            }
+            Err(e) => {
+                log_error("ui", &format!("clear_completed_jobs failed: {e}"));
+                let _ = tx.send(BgEvent::StatusError(e));
             }
         });
-        self.jobs
-            .retain(|j| matches!(j.state.as_str(), "pending" | "processing" | "submitted"));
+        self.jobs.retain(JobRecord::is_active);
         cx.notify();
     }
 
@@ -1329,9 +1341,7 @@ impl Render for AirPrintView {
             }
         } else {
             // Queue Tab
-            let has_finished = self.jobs.iter().any(|j| {
-                !matches!(j.state.as_str(), "pending" | "processing" | "submitted")
-            });
+            let has_finished = self.jobs.iter().any(|j| !j.is_active());
             content = content.child(
                 div()
                     .flex()
@@ -1381,8 +1391,7 @@ impl Render for AirPrintView {
             } else {
                 for (idx, j) in self.jobs.iter().cloned().enumerate() {
                     let (state_label, is_done) = self.localized_job_state(&j.state);
-                    let can_cancel = matches!(j.state.as_str(), "pending" | "processing" | "submitted")
-                        && j.remote_job_id.is_some();
+                    let can_cancel = j.is_active() && j.remote_job_id.is_some();
                     let pages_text = if j.pages == 1 {
                         self.catalog.tr("1 page").to_string()
                     } else {

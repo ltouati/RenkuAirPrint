@@ -4,15 +4,24 @@
 #include "AirPrintBridgeCore.h"
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
 #include <limits>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
+#endif
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
 #endif
 
 namespace renku_airprint {
@@ -259,6 +268,162 @@ ReadIpcFrame(int fd, std::string& outPayload, size_t maxBytes)
 		return false;
 	outPayload.assign(len, '\0');
 	return ReadExact(fd, reinterpret_cast<uint8_t*>(&outPayload[0]), len);
+}
+
+int32_t
+ParseClampedInt32(const char* text, int32_t minVal, int32_t maxVal, int32_t fallback)
+{
+	if (text == nullptr || minVal > maxVal)
+		return fallback;
+	const char* start = text;
+	while (*start != '\0' && std::isspace(static_cast<unsigned char>(*start)))
+		++start;
+	if (*start == '\0')
+		return fallback;
+
+	errno = 0;
+	char* end = nullptr;
+	long long parsed = std::strtoll(start, &end, 10);
+	if (end == start)
+		return fallback;
+	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+		++end;
+	if (*end != '\0')
+		return fallback;
+	if (errno == ERANGE) {
+		if (parsed < 0)
+			return minVal;
+		return maxVal;
+	}
+	if (parsed < static_cast<long long>(minVal))
+		return minVal;
+	if (parsed > static_cast<long long>(maxVal))
+		return maxVal;
+	return static_cast<int32_t>(parsed);
+}
+
+std::string
+SanitizeLogMessage(const std::string& raw, size_t maxBytes)
+{
+	std::string out;
+	out.reserve(raw.size() < maxBytes ? raw.size() : maxBytes);
+	for (unsigned char c : raw) {
+		if (out.size() >= maxBytes)
+			break;
+		if (c == '\n' || c == '\r') {
+			out.push_back(' ');
+		} else if (c >= 0x20 && c != 0x7F) {
+			out.push_back(static_cast<char>(c));
+		}
+	}
+	return out;
+}
+
+static bool
+EnsureDirectoryPathSafe(const std::string& dirPath)
+{
+	if (dirPath.empty() || dirPath == "/")
+		return true;
+
+	size_t pos = (dirPath[0] == '/') ? 1 : 0;
+	while (pos <= dirPath.size()) {
+		size_t slash = dirPath.find('/', pos);
+		std::string prefix = (slash == std::string::npos)
+			? dirPath
+			: dirPath.substr(0, slash);
+		if (!prefix.empty()) {
+			struct stat st;
+			if (lstat(prefix.c_str(), &st) == 0) {
+				if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
+					return false;
+			} else if (errno == ENOENT) {
+				if (mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST)
+					return false;
+				if (lstat(prefix.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
+					return false;
+			} else {
+				return false;
+			}
+		}
+		if (slash == std::string::npos)
+			break;
+		pos = slash + 1;
+	}
+	return true;
+}
+
+bool
+AppendSafeLogLine(const std::string& logPath, const char* level, const char* component,
+	const std::string& message, size_t maxLogBytes)
+{
+	if (logPath.empty())
+		return false;
+
+	size_t slash = logPath.rfind('/');
+	if (slash != std::string::npos && slash > 0) {
+		std::string parent = logPath.substr(0, slash);
+		if (!EnsureDirectoryPathSafe(parent))
+			return false;
+	}
+
+	struct stat st;
+	if (lstat(logPath.c_str(), &st) == 0) {
+		if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
+			return false;
+		if (maxLogBytes > 0 && st.st_size >= 0
+			&& static_cast<size_t>(st.st_size) >= maxLogBytes) {
+			std::string rotated = logPath + ".1";
+			struct stat rotSt;
+			bool rotatedUnsafe = (lstat(rotated.c_str(), &rotSt) == 0)
+				&& (S_ISLNK(rotSt.st_mode) || S_ISDIR(rotSt.st_mode));
+			if (!rotatedUnsafe)
+				(void)std::rename(logPath.c_str(), rotated.c_str());
+		}
+	} else if (errno != ENOENT) {
+		return false;
+	}
+
+	int fd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return false;
+
+	time_t now = std::time(nullptr);
+	struct tm tmBuf;
+	gmtime_r(&now, &tmBuf);
+	char ts[32];
+	if (std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S.000Z", &tmBuf) == 0)
+		std::snprintf(ts, sizeof(ts), "1970-01-01 00:00:00.000Z");
+
+	std::string line;
+	line.reserve(128 + message.size());
+	line += '[';
+	line += ts;
+	line += "] [";
+	line += SanitizeLogMessage(level != nullptr ? level : "INFO", 16);
+	line += "] [";
+	line += SanitizeLogMessage(component != nullptr ? component : "addon", 32);
+	line += "] ";
+	line += SanitizeLogMessage(message, 512);
+	line += '\n';
+
+	size_t written = 0;
+	bool ok = true;
+	while (written < line.size()) {
+		ssize_t n = write(fd, line.data() + written, line.size() - written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			ok = false;
+			break;
+		}
+		if (n == 0) {
+			ok = false;
+			break;
+		}
+		written += static_cast<size_t>(n);
+	}
+	close(fd);
+	return ok;
 }
 
 } // namespace renku_airprint

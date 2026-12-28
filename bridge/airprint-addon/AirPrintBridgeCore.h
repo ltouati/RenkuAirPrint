@@ -58,6 +58,11 @@ bool WriteIpcFrame(int fd, const std::string& payload);
 bool ReadIpcFrame(int fd, std::string& outPayload, size_t maxBytes = kMaxIpcFrameBytes);
 bool WriteAll(int fd, const uint8_t* data, size_t len);
 
+int32_t ParseClampedInt32(const char* text, int32_t minVal, int32_t maxVal, int32_t fallback);
+std::string SanitizeLogMessage(const std::string& raw, size_t maxBytes = 512);
+bool AppendSafeLogLine(const std::string& logPath, const char* level, const char* component,
+	const std::string& message, size_t maxLogBytes = 2u * 1024u * 1024u);
+
 } // namespace renku_airprint
 
 #endif // RENKU_AIRPRINT_BRIDGE_CORE_H

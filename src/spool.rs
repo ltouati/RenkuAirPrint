@@ -181,8 +181,16 @@ pub fn test_page_dimensions_px(printer: &SavedPrinter, dpi: u32) -> (u32, u32) {
 /// Renders a full-page AirPrint test page matching the printer's exact media size
 /// with margins, header banner, and color/grayscale calibration bars.
 pub fn render_test_page(width_px: u32, height_px: u32, color_mode: ColorMode) -> Vec<u8> {
-    let w = width_px as usize;
-    let h = height_px as usize;
+    let w = (width_px.clamp(1, 4960)) as usize;
+    let h = (height_px.clamp(1, 7016)) as usize;
+    let bpp = match color_mode {
+        ColorMode::Color => 3usize,
+        ColorMode::Monochrome => 1usize,
+    };
+    let total_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(bpp))
+        .expect("bounded test page buffer size");
     let margin_x = (w / 10).max(24);
     let margin_y = (h / 12).max(24);
     let inner_right = w.saturating_sub(margin_x);
@@ -195,7 +203,7 @@ pub fn render_test_page(width_px: u32, height_px: u32, color_mode: ColorMode) ->
 
     match color_mode {
         ColorMode::Color => {
-            let mut pixels = vec![0xFFu8; w * h * 3];
+            let mut pixels = vec![0xFFu8; total_bytes];
             let set_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, rgb: [u8; 3]| {
                 for y in y0.min(h)..y1.min(h) {
                     let row_off = y * w * 3;
@@ -247,7 +255,7 @@ pub fn render_test_page(width_px: u32, height_px: u32, color_mode: ColorMode) ->
             pixels
         }
         ColorMode::Monochrome => {
-            let mut pixels = vec![0xFFu8; w * h];
+            let mut pixels = vec![0xFFu8; total_bytes];
             let set_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, g: u8| {
                 for y in y0.min(h)..y1.min(h) {
                     let row_off = y * w;
@@ -477,5 +485,7 @@ mod tests {
         assert_eq!(rgb.len(), 320 * 440 * 3);
         let gray = render_test_page(320, 440, ColorMode::Monochrome);
         assert_eq!(gray.len(), 320 * 440);
+        // Zero and oversized inputs are safely clamped without panicking or OOM
+        assert_eq!(render_test_page(0, 0, ColorMode::Monochrome).len(), 1);
     }
 }

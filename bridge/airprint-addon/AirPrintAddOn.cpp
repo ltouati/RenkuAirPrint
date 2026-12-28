@@ -31,6 +31,7 @@
 #include <View.h>
 #include <Window.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -40,12 +41,14 @@
 #include <exception>
 #include <fcntl.h>
 #include <limits>
+#include <new>
 #include <pwd.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -104,21 +107,7 @@ LogAddon(const char* level, const char* fmt, ...)
 	std::vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
 
-	time_t now = std::time(nullptr);
-	struct tm tmBuf;
-	gmtime_r(&now, &tmBuf);
-	char ts[32];
-	std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S.000Z", &tmBuf);
-
-	std::string logPath = DefaultLogPath();
-	int fd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-	if (fd >= 0) {
-		char line[640];
-		int n = std::snprintf(line, sizeof(line), "[%s] [%s] [addon] %s\n", ts, level, msg);
-		if (n > 0)
-			(void)write(fd, line, static_cast<size_t>(n));
-		close(fd);
-	}
+	(void)AppendSafeLogLine(DefaultLogPath(), level, "addon", msg);
 }
 
 static std::string
@@ -142,21 +131,42 @@ TrySpawnDaemon(const char* binPath)
 	if (access(binPath, X_OK) != 0)
 		return;
 	LogAddon("INFO", "auto-starting %s", binPath);
-	pid_t pid = fork();
-	if (pid == 0) {
-		setsid();
-		int devnull = open("/dev/null", O_RDWR);
-		if (devnull >= 0) {
-			dup2(devnull, STDIN_FILENO);
-			dup2(devnull, STDOUT_FILENO);
-			dup2(devnull, STDERR_FILENO);
-			if (devnull > 2)
-				close(devnull);
+
+	// Double-fork so the intermediate child exits immediately and is reaped
+	// by waitpid(), preventing zombie processes inside print_addon_server.
+	pid_t first = fork();
+	if (first < 0)
+		return;
+	if (first > 0) {
+		while (waitpid(first, nullptr, 0) < 0 && errno == EINTR) {
 		}
-		char* const argv[] = {const_cast<char*>(binPath), nullptr};
-		execv(binPath, argv);
-		_exit(127);
+		return;
 	}
+
+	setsid();
+	pid_t second = fork();
+	if (second != 0)
+		_exit(second < 0 ? 127 : 0);
+
+	int devnull = open("/dev/null", O_RDWR);
+	if (devnull >= 0) {
+		dup2(devnull, STDIN_FILENO);
+		dup2(devnull, STDOUT_FILENO);
+		dup2(devnull, STDERR_FILENO);
+		if (devnull > STDERR_FILENO)
+			close(devnull);
+	}
+	long maxFd = sysconf(_SC_OPEN_MAX);
+	if (maxFd < 64)
+		maxFd = 256;
+	else if (maxFd > 1024)
+		maxFd = 1024;
+	for (int fd = STDERR_FILENO + 1; fd < static_cast<int>(maxFd); ++fd)
+		close(fd);
+
+	char* const argv[] = {const_cast<char*>(binPath), nullptr};
+	execv(binPath, argv);
+	_exit(127);
 }
 
 static int
@@ -362,6 +372,18 @@ DetectSelectedPaperIndex(const BMessage* settings, const BString& defaultMedia)
 	return 0;
 }
 
+static void
+AllowOnlyDigits(BTextControl* control)
+{
+	if (control == nullptr || control->TextView() == nullptr)
+		return;
+	BTextView* tv = control->TextView();
+	for (uint32 ch = 0; ch < 128; ++ch) {
+		if (ch < '0' || ch > '9')
+			tv->DisallowChar(ch);
+	}
+}
+
 class AirPrintPageSetupWindow : public BWindow {
 public:
 	AirPrintPageSetupWindow(const BString& printerName, BMessage* settings,
@@ -373,7 +395,8 @@ public:
 				| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
 		fSettings(settings),
 		fDoneSem(create_sem(0, "airprint_page_setup")),
-		fResult(B_CANCEL)
+		fResult(B_CANCEL),
+		fCompleted(false)
 	{
 		if (!printerName.IsEmpty()) {
 			BString title(printerName);
@@ -435,6 +458,7 @@ public:
 		BString scaleStr;
 		scaleStr << static_cast<int32>(std::round(scaleVal));
 		fScaleControl = new BTextControl("scale", "Scale (%):", scaleStr.String(), nullptr);
+		AllowOnlyDigits(fScaleControl);
 
 		BButton* cancelBtn = new BButton("cancel", "Cancel", new BMessage(kMsgCancel));
 		BButton* okBtn = new BButton("ok", "OK", new BMessage(kMsgOk));
@@ -470,19 +494,23 @@ public:
 
 	status_t Go()
 	{
+		if (fDoneSem < 0) {
+			if (Lock())
+				Quit();
+			return B_NO_MEMORY;
+		}
 		Show();
 		while (acquire_sem(fDoneSem) == B_INTERRUPTED) {
 		}
 		status_t res = fResult;
-		Lock();
-		Quit();
+		if (Lock())
+			Quit();
 		return res;
 	}
 
 	bool QuitRequested() override
 	{
-		fResult = B_CANCEL;
-		release_sem(fDoneSem);
+		Complete(B_CANCEL);
 		return false;
 	}
 
@@ -491,12 +519,10 @@ public:
 		switch (msg->what) {
 			case kMsgOk:
 				ApplyToMessage();
-				fResult = B_OK;
-				release_sem(fDoneSem);
+				Complete(B_OK);
 				break;
 			case kMsgCancel:
-				fResult = B_CANCEL;
-				release_sem(fDoneSem);
+				Complete(B_CANCEL);
 				break;
 			default:
 				BWindow::MessageReceived(msg);
@@ -511,6 +537,16 @@ private:
 		kMsgPaperChanged = 'appp',
 		kMsgOrientChanged = 'apor',
 	};
+
+	void Complete(status_t result)
+	{
+		if (fCompleted)
+			return;
+		fCompleted = true;
+		fResult = result;
+		if (fDoneSem >= 0)
+			release_sem(fDoneSem);
+	}
 
 	void ApplyToMessage()
 	{
@@ -531,9 +567,8 @@ private:
 		if (BMenuItem* marked = fDpiField->Menu()->FindMarked())
 			dpi = fDpiField->Menu()->IndexOf(marked) == 1 ? 600 : 300;
 
-		float scale = static_cast<float>(std::atoi(fScaleControl->Text()));
-		if (scale < 10.0f || scale > 400.0f)
-			scale = 100.0f;
+		float scale = static_cast<float>(
+			ParseClampedInt32(fScaleControl->Text(), 10, 400, 100));
 
 		float w = (orientation == 1) ? preset.heightPt : preset.widthPt;
 		float h = (orientation == 1) ? preset.widthPt : preset.heightPt;
@@ -553,6 +588,7 @@ private:
 	BMessage* fSettings;
 	sem_id fDoneSem;
 	status_t fResult;
+	bool fCompleted;
 	BMenuField* fPaperField;
 	BMenuField* fOrientField;
 	BMenuField* fDpiField;
@@ -570,7 +606,8 @@ public:
 				| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
 		fSettings(settings),
 		fDoneSem(create_sem(0, "airprint_job_setup")),
-		fResult(B_CANCEL)
+		fResult(B_CANCEL),
+		fCompleted(false)
 	{
 		if (!printerName.IsEmpty()) {
 			BString title(printerName);
@@ -594,6 +631,8 @@ public:
 		toStr << (lastPage < 100000 && lastPage >= firstPage ? lastPage : 1);
 		fFromControl = new BTextControl("from", "From:", fromStr.String(), nullptr);
 		fToControl = new BTextControl("to", "To:", toStr.String(), nullptr);
+		AllowOnlyDigits(fFromControl);
+		AllowOnlyDigits(fToControl);
 		fFromControl->SetEnabled(!allPages);
 		fToControl->SetEnabled(!allPages);
 
@@ -604,6 +643,7 @@ public:
 		BString copiesStr;
 		copiesStr << copies;
 		fCopiesControl = new BTextControl("copies", "Copies:", copiesStr.String(), nullptr);
+		AllowOnlyDigits(fCopiesControl);
 
 		bool color = defaultColor;
 		settings->FindBool(kAttrAirPrintColor, &color);
@@ -675,19 +715,23 @@ public:
 
 	status_t Go()
 	{
+		if (fDoneSem < 0) {
+			if (Lock())
+				Quit();
+			return B_NO_MEMORY;
+		}
 		Show();
 		while (acquire_sem(fDoneSem) == B_INTERRUPTED) {
 		}
 		status_t res = fResult;
-		Lock();
-		Quit();
+		if (Lock())
+			Quit();
 		return res;
 	}
 
 	bool QuitRequested() override
 	{
-		fResult = B_CANCEL;
-		release_sem(fDoneSem);
+		Complete(B_CANCEL);
 		return false;
 	}
 
@@ -702,12 +746,10 @@ public:
 			}
 			case kMsgOk:
 				ApplyToMessage();
-				fResult = B_OK;
-				release_sem(fDoneSem);
+				Complete(B_OK);
 				break;
 			case kMsgCancel:
-				fResult = B_CANCEL;
-				release_sem(fDoneSem);
+				Complete(B_CANCEL);
 				break;
 			default:
 				BWindow::MessageReceived(msg);
@@ -722,24 +764,26 @@ private:
 		kMsgRangeToggle = 'ajrg',
 	};
 
+	void Complete(status_t result)
+	{
+		if (fCompleted)
+			return;
+		fCompleted = true;
+		fResult = result;
+		if (fDoneSem >= 0)
+			release_sem(fDoneSem);
+	}
+
 	void ApplyToMessage()
 	{
 		int32 firstPage = 1;
 		int32 lastPage = std::numeric_limits<int32>::max();
 		if (fRangeRadio->Value() == B_CONTROL_ON) {
-			firstPage = std::atoi(fFromControl->Text());
-			lastPage = std::atoi(fToControl->Text());
-			if (firstPage < 1)
-				firstPage = 1;
-			if (lastPage < firstPage)
-				lastPage = firstPage;
+			firstPage = ParseClampedInt32(fFromControl->Text(), 1, 100000, 1);
+			lastPage = ParseClampedInt32(fToControl->Text(), firstPage, 100000, firstPage);
 		}
 
-		int32 copies = std::atoi(fCopiesControl->Text());
-		if (copies < 1)
-			copies = 1;
-		if (copies > 999)
-			copies = 999;
+		int32 copies = ParseClampedInt32(fCopiesControl->Text(), 1, 999, 1);
 
 		bool color = true;
 		if (BMenuItem* marked = fColorField->Menu()->FindMarked())
@@ -765,6 +809,7 @@ private:
 	BMessage* fSettings;
 	sem_id fDoneSem;
 	status_t fResult;
+	bool fCompleted;
 	BRadioButton* fAllRadio;
 	BRadioButton* fRangeRadio;
 	BTextControl* fFromControl;
@@ -828,6 +873,8 @@ config_page(BNode* spoolDir, BMessage* msg)
 		LogAddon("INFO", "config_page opened for '%s'", printerName.String());
 
 		BMessage* copy = (msg != nullptr) ? new BMessage(*msg) : default_settings(spoolDir);
+		if (copy == nullptr)
+			return nullptr;
 		AirPrintPageSetupWindow* win = new AirPrintPageSetupWindow(
 			printerName, copy, defaultMedia, defaultDpi);
 		if (win->Go() != B_OK) {
@@ -858,14 +905,18 @@ config_job(BNode* spoolDir, BMessage* msg)
 		LogAddon("INFO", "config_job opened for '%s'", printerName.String());
 
 		BMessage* copy = (msg != nullptr) ? new BMessage(*msg) : default_settings(spoolDir);
+		if (copy == nullptr)
+			return nullptr;
 		if (!copy->HasRect("paper_rect")) {
 			BMessage* def = default_settings(spoolDir);
-			BRect r;
-			if (def->FindRect("paper_rect", &r) == B_OK)
-				copy->AddRect("paper_rect", r);
-			if (def->FindRect("printable_rect", &r) == B_OK)
-				copy->AddRect("printable_rect", r);
-			delete def;
+			if (def != nullptr) {
+				BRect r;
+				if (def->FindRect("paper_rect", &r) == B_OK)
+					copy->AddRect("paper_rect", r);
+				if (def->FindRect("printable_rect", &r) == B_OK)
+					copy->AddRect("printable_rect", r);
+				delete def;
+			}
 		}
 		AirPrintJobSetupWindow* win = new AirPrintJobSetupWindow(
 			printerName, copy, defaultColor, defaultDuplex);
@@ -1072,7 +1123,11 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 
 	std::vector<uint8_t> rasterBuf;
 	bool ok = true;
-	const float scale = static_cast<float>(dpi) / 72.0f;
+	float userScale = 100.0f;
+	jobSettings.FindFloat("scale", &userScale);
+	if (!std::isfinite(userScale) || userScale < 10.0f || userScale > 400.0f)
+		userScale = 100.0f;
+	const float scale = (static_cast<float>(dpi) / 72.0f) * (userScale / 100.0f);
 
 	for (int32 p = firstPage - 1; p < lastPage && ok; ++p) {
 		const SpoolPageInfo& page = pages[static_cast<size_t>(p)];
@@ -1157,6 +1212,6 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 	try {
 		return TakeJobImpl(spoolFile, spoolDir);
 	} catch (...) {
-		return new BMessage('baad');
+		return new (std::nothrow) BMessage('baad');
 	}
 }

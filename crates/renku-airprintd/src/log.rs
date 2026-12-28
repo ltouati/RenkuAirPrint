@@ -3,15 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
-static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn default_log_path() -> PathBuf {
     if let Ok(p) = std::env::var("RENKU_AIRPRINT_LOG")
@@ -30,82 +24,8 @@ pub fn default_log_path() -> PathBuf {
     PathBuf::from("/boot/home/config/var/log/renku-airprint.log")
 }
 
-fn format_utc_timestamp() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs();
-    let millis = dur.subsec_millis();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{millis:03}Z")
-}
-
-fn sanitize_line(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .filter(|c| !c.is_control())
-        .take(1024)
-        .collect()
-}
-
 pub fn append_log_to(path: &Path, level: &str, component: &str, msg: &str) {
-    let _guard = LOG_LOCK.lock().ok();
-    let line = format!(
-        "[{}] [{}] [{}] {}\n",
-        format_utc_timestamp(),
-        level,
-        component,
-        sanitize_line(msg)
-    );
-    eprint!("{line}");
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if let Ok(meta) = std::fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                return;
-            }
-        } else {
-            if std::fs::create_dir_all(parent).is_err() {
-                return;
-            }
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        if meta.len() >= MAX_LOG_BYTES {
-            let rotated = path.with_extension("log.1");
-            let _ = std::fs::rename(path, rotated);
-        }
-    }
-
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    renku_mdns::log::append_log_to_with_limit(path, level, component, msg, MAX_LOG_BYTES);
 }
 
 pub fn log_info(component: &str, msg: &str) {

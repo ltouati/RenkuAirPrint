@@ -6,7 +6,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace renku_airprint;
@@ -98,12 +101,109 @@ static void TestIpcFramingOverSocketpair()
 	close(fds[1]);
 }
 
+static std::string ReadFileToString(const std::string& path)
+{
+	std::ifstream ifs(path);
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	return oss.str();
+}
+
+static void TestParseClampedInt32()
+{
+	assert(ParseClampedInt32("100", 10, 400, 100) == 100);
+	assert(ParseClampedInt32("  42 ", 1, 999, 1) == 42);
+	assert(ParseClampedInt32("0", 1, 999, 1) == 1);
+	assert(ParseClampedInt32("5000", 1, 999, 1) == 999);
+	assert(ParseClampedInt32("999999999999999999999999", 1, 999, 1) == 999);
+	assert(ParseClampedInt32("-999999999999999999999999", 1, 999, 1) == 1);
+	assert(ParseClampedInt32("abc", 1, 999, 7) == 7);
+	assert(ParseClampedInt32("12px", 1, 999, 7) == 7);
+	assert(ParseClampedInt32("", 1, 999, 7) == 7);
+	assert(ParseClampedInt32(nullptr, 1, 999, 7) == 7);
+}
+
+static void TestSafeLoggingAndSymlinkDefenses()
+{
+	// Log injection sanitization & length cap
+	std::string clean = SanitizeLogMessage("hello\r\n[FAKE]\x01\x7fworld", 64);
+	assert(clean == "hello  [FAKE]world");
+	std::string capped = SanitizeLogMessage(std::string(1000, 'A'), 512);
+	assert(capped.size() == 512);
+
+	std::string base = "/tmp/renku-addon-log-test-" + std::to_string(getpid());
+	std::string nestedLog = base + "/sub/airprint.log";
+	(void)unlink(nestedLog.c_str());
+	(void)unlink((nestedLog + ".1").c_str());
+
+	// Auto-creates missing parent directories and writes sanitized line
+	assert(AppendSafeLogLine(nestedLog, "INFO", "addon", "job\nstarted", 1024));
+	std::string content = ReadFileToString(nestedLog);
+	assert(content.find("[INFO] [addon] job started\n") != std::string::npos);
+
+	// Very long message (> 640 bytes) must never overflow or crash (regression for snprintf bug)
+	assert(AppendSafeLogLine(nestedLog, "WARN", "addon", std::string(1200, 'X'), 1024 * 1024));
+
+	// Rotation creates .1 when exceeding maxLogBytes
+	std::string rotLog = base + "/rot";
+	(void)unlink(rotLog.c_str());
+	(void)unlink((rotLog + ".1").c_str());
+	assert(AppendSafeLogLine(rotLog, "INFO", "addon", "first-record", 16));
+	assert(AppendSafeLogLine(rotLog, "INFO", "addon", "second-record", 16));
+	assert(ReadFileToString(rotLog + ".1").find("first-record") != std::string::npos);
+	assert(ReadFileToString(rotLog).find("second-record") != std::string::npos);
+
+	// Symlink file target must be refused
+	std::string victim = base + "/victim.txt";
+	{
+		std::ofstream ofs(victim);
+		ofs << "untouched";
+	}
+	std::string symLog = base + "/sym.log";
+	(void)unlink(symLog.c_str());
+	assert(symlink(victim.c_str(), symLog.c_str()) == 0);
+	assert(!AppendSafeLogLine(symLog, "ERROR", "addon", "clobber", 1024));
+	assert(ReadFileToString(victim) == "untouched");
+
+	// Symlink parent directory must be refused
+	std::string symDir = base + "/symdir";
+	(void)unlink(symDir.c_str());
+	assert(symlink((base + "/sub").c_str(), symDir.c_str()) == 0);
+	assert(!AppendSafeLogLine(symDir + "/evil.log", "ERROR", "addon", "nope", 1024));
+
+	// Symlink rotation target (.1) must not be replaced
+	std::string protLog = base + "/prot.log";
+	std::string protRot = protLog + ".1";
+	(void)unlink(protLog.c_str());
+	(void)unlink(protRot.c_str());
+	assert(symlink(victim.c_str(), protRot.c_str()) == 0);
+	assert(AppendSafeLogLine(protLog, "INFO", "addon", "entry1", 8));
+	assert(AppendSafeLogLine(protLog, "INFO", "addon", "entry2", 8));
+	struct stat st;
+	assert(lstat(protRot.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+	assert(ReadFileToString(victim) == "untouched");
+
+	// Cleanup
+	(void)unlink(protLog.c_str());
+	(void)unlink(protRot.c_str());
+	(void)unlink(symDir.c_str());
+	(void)unlink(symLog.c_str());
+	(void)unlink(victim.c_str());
+	(void)unlink(rotLog.c_str());
+	(void)unlink((rotLog + ".1").c_str());
+	(void)unlink(nestedLog.c_str());
+	(void)rmdir((base + "/sub").c_str());
+	(void)rmdir(base.c_str());
+}
+
 int main()
 {
 	TestUnits();
 	TestBgraConversionsAndBoundsChecking();
 	TestJsonEscapingAndPayloads();
 	TestIpcFramingOverSocketpair();
+	TestParseClampedInt32();
+	TestSafeLoggingAndSymlinkDefenses();
 	std::puts("[OK] All AirPrintBridgeCore C++ tests passed");
 	return 0;
 }

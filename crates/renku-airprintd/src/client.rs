@@ -14,7 +14,26 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
+
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+fn spawn_detached_daemon(bin: &Path) -> std::io::Result<()> {
+    let mut child = Command::new(bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Reap the child handle in a background waiter so exiting daemons never
+    // accumulate as <defunct> zombies inside long-lived UI processes.
+    let _ = std::thread::Builder::new()
+        .name("daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct AirPrintClient {
@@ -41,6 +60,11 @@ impl AirPrintClient {
         if UnixStream::connect(&self.socket_path).is_ok() {
             return;
         }
+        let _guard = SPAWN_LOCK.lock().ok();
+        // Re-check inside lock in case a sibling thread just brought the daemon up.
+        if UnixStream::connect(&self.socket_path).is_ok() {
+            return;
+        }
 
         // Start shared mDNS daemon first if installed and not yet listening.
         let mdns = MdnsClient::default();
@@ -48,13 +72,8 @@ impl AirPrintClient {
             let mdns_bin = Path::new("/boot/system/bin/renku-mdnsd");
             if mdns_bin.exists() {
                 log_info("client", "auto-starting /boot/system/bin/renku-mdnsd");
-                match Command::new(mdns_bin)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(_) => {
+                match spawn_detached_daemon(mdns_bin) {
+                    Ok(()) => {
                         for _ in 0..10 {
                             std::thread::sleep(Duration::from_millis(50));
                             if mdns.ping().is_ok() {
@@ -70,13 +89,8 @@ impl AirPrintClient {
         let airprintd_bin = Path::new("/boot/system/bin/renku-airprintd");
         if airprintd_bin.exists() {
             log_info("client", "auto-starting /boot/system/bin/renku-airprintd");
-            match Command::new(airprintd_bin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(_) => {
+            match spawn_detached_daemon(airprintd_bin) {
+                Ok(()) => {
                     for _ in 0..40 {
                         std::thread::sleep(Duration::from_millis(50));
                         if UnixStream::connect(&self.socket_path).is_ok() {

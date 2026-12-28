@@ -111,6 +111,14 @@ pub struct JobRecord {
     pub detail: String,
 }
 
+impl JobRecord {
+    /// Returns true while the job has not reached a terminal state
+    /// (`completed`, `canceled`, `aborted`, or `failed`).
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "pending" | "processing" | "submitted")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum AirPrintRequest {
