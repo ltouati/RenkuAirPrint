@@ -38,6 +38,7 @@ fi
 mkdir -p "$OUT_DIR"
 
 "$CXX" -std=c++17 -O2 -fPIC -shared -Wall -Wextra \
+  -Wl,--no-undefined \
   --sysroot="$SYSROOT" \
   -I"$SCRIPT_DIR" \
   -I"$HDR_ROOT/os" \
@@ -48,7 +49,7 @@ mkdir -p "$OUT_DIR"
   "$SCRIPT_DIR/AirPrintBridgeCore.cpp" \
   "$SCRIPT_DIR/AirPrintAddOn.cpp" \
   "${LIB_FLAGS[@]}" \
-  -lbe -lstdc++ \
+  -lbe -lnetwork -lstdc++ -lgcc_s \
   -o "$OUT_DIR/AirPrint"
 
 echo "[OK] Built Haiku Print Driver Add-on: $OUT_DIR/AirPrint"

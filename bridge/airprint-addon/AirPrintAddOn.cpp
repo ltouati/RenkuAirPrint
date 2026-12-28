@@ -3,22 +3,33 @@
 
 // Thin RenkuOS/Haiku Print Driver Add-on ("add-ons/Print/AirPrint").
 // Bridges PrintAddOnServer (BPrintJob / BPicture spool files) to renku-airprintd
-// over a local Unix domain socket without needing legacy transport add-ons.
+// over a local Unix domain socket, with native Haiku Page Setup and Job Setup dialogs.
 
 #include "AirPrintBridgeCore.h"
 
 #include <Alert.h>
 #include <Bitmap.h>
+#include <Button.h>
 #include <Directory.h>
 #include <File.h>
+#include <LayoutBuilder.h>
+#include <MenuField.h>
+#include <MenuItem.h>
 #include <Message.h>
 #include <Node.h>
+#include <OS.h>
 #include <Picture.h>
+#include <PopUpMenu.h>
 #include <PrintJob.h>
+#include <RadioButton.h>
 #include <Rect.h>
 #include <Region.h>
+#include <Screen.h>
+#include <SeparatorView.h>
 #include <String.h>
+#include <TextControl.h>
 #include <View.h>
+#include <Window.h>
 
 #include <cmath>
 #include <cstdarg>
@@ -54,20 +65,23 @@ static const char* kAttrAirPrintMedia = "be:airprint_media";
 
 static constexpr int32 kMaxPicturesPerPage = 65536;
 
-static std::string
-DefaultDaemonSocketPath()
-{
-	const char* envSock = std::getenv("RENKU_AIRPRINTD_SOCKET");
-	if (envSock != nullptr && envSock[0] != '\0')
-		return envSock;
-	const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-	if (xdg != nullptr && xdg[0] != '\0')
-		return std::string(xdg) + "/renku/renku-airprintd.sock";
-	const char* home = std::getenv("HOME");
-	if (home != nullptr && home[0] != '\0')
-		return std::string(home) + "/config/var/run/renku/renku-airprintd.sock";
-	return "/boot/home/config/var/run/renku/renku-airprintd.sock";
-}
+struct PaperPreset {
+	const char* label;
+	const char* ippMedia;
+	float widthPt;
+	float heightPt;
+};
+
+// Exact point sizes matching Haiku print_server ConfigWindow::GetPageFormat()
+static const PaperPreset kPaperPresets[] = {
+	{"A4", "iso_a4_210x297mm", 595.0f, 842.0f},
+	{"Letter", "na_letter_8.5x11in", 612.0f, 792.0f},
+	{"Legal", "na_legal_8.5x14in", 612.0f, 1008.0f},
+	{"A5", "iso_a5_148x210mm", 421.0f, 595.0f},
+	{"A3", "iso_a3_297x420mm", 842.0f, 1190.0f},
+	{"B5", "iso_b5_176x250mm", 501.0f, 709.0f},
+	{"4x6 Photo", "na_index-4x6_4x6in", 288.0f, 432.0f},
+};
 
 static std::string
 DefaultLogPath()
@@ -105,6 +119,21 @@ LogAddon(const char* level, const char* fmt, ...)
 			(void)write(fd, line, static_cast<size_t>(n));
 		close(fd);
 	}
+}
+
+static std::string
+DefaultDaemonSocketPath()
+{
+	const char* envSock = std::getenv("RENKU_AIRPRINTD_SOCKET");
+	if (envSock != nullptr && envSock[0] != '\0')
+		return envSock;
+	const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+	if (xdg != nullptr && xdg[0] != '\0')
+		return std::string(xdg) + "/renku/renku-airprintd.sock";
+	const char* home = std::getenv("HOME");
+	if (home != nullptr && home[0] != '\0')
+		return std::string(home) + "/config/var/run/renku/renku-airprintd.sock";
+	return "/boot/home/config/var/run/renku/renku-airprintd.sock";
 }
 
 static void
@@ -260,6 +289,491 @@ CurrentUserName()
 	return "user";
 }
 
+static void
+ReplaceRect(BMessage* msg, const char* name, const BRect& rect)
+{
+	msg->RemoveName(name);
+	msg->AddRect(name, rect);
+}
+
+static void
+ReplaceInt32(BMessage* msg, const char* name, int32 val)
+{
+	msg->RemoveName(name);
+	msg->AddInt32(name, val);
+}
+
+static void
+ReplaceFloat(BMessage* msg, const char* name, float val)
+{
+	msg->RemoveName(name);
+	msg->AddFloat(name, val);
+}
+
+static void
+ReplaceBool(BMessage* msg, const char* name, bool val)
+{
+	msg->RemoveName(name);
+	msg->AddBool(name, val);
+}
+
+static void
+ReplaceString(BMessage* msg, const char* name, const char* val)
+{
+	msg->RemoveName(name);
+	msg->AddString(name, val);
+}
+
+static const PaperPreset&
+PresetForMedia(const BString& media)
+{
+	for (const auto& preset : kPaperPresets) {
+		if (media.ICompare(preset.ippMedia) == 0 || media.ICompare(preset.label) == 0)
+			return preset;
+	}
+	return kPaperPresets[0]; // A4 default
+}
+
+static size_t
+DetectSelectedPaperIndex(const BMessage* settings, const BString& defaultMedia)
+{
+	BString media;
+	if (settings->FindString(kAttrAirPrintMedia, &media) == B_OK && !media.IsEmpty()) {
+		for (size_t i = 0; i < sizeof(kPaperPresets) / sizeof(kPaperPresets[0]); ++i) {
+			if (media.ICompare(kPaperPresets[i].ippMedia) == 0)
+				return i;
+		}
+	}
+	BRect rect;
+	if (settings->FindRect("paper_rect", &rect) == B_OK) {
+		float w = std::floor(rect.Width() + 0.5f);
+		float h = std::floor(rect.Height() + 0.5f);
+		for (size_t i = 0; i < sizeof(kPaperPresets) / sizeof(kPaperPresets[0]); ++i) {
+			if ((kPaperPresets[i].widthPt == w && kPaperPresets[i].heightPt == h)
+				|| (kPaperPresets[i].widthPt == h && kPaperPresets[i].heightPt == w)) {
+				return i;
+			}
+		}
+	}
+	for (size_t i = 0; i < sizeof(kPaperPresets) / sizeof(kPaperPresets[0]); ++i) {
+		if (defaultMedia.ICompare(kPaperPresets[i].ippMedia) == 0)
+			return i;
+	}
+	return 0;
+}
+
+class AirPrintPageSetupWindow : public BWindow {
+public:
+	AirPrintPageSetupWindow(const BString& printerName, BMessage* settings,
+		const BString& defaultMedia, int32 defaultDpi)
+		:
+		BWindow(BRect(0, 0, 340, 200), "Page Setup",
+			B_TITLED_WINDOW_LOOK, B_MODAL_APP_WINDOW_FEEL,
+			B_NOT_RESIZABLE | B_NOT_MINIMIZABLE | B_NOT_ZOOMABLE
+				| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
+		fSettings(settings),
+		fDoneSem(create_sem(0, "airprint_page_setup")),
+		fResult(B_CANCEL)
+	{
+		if (!printerName.IsEmpty()) {
+			BString title(printerName);
+			title << " — Page Setup";
+			SetTitle(title.String());
+		}
+
+		size_t selectedPaper = DetectSelectedPaperIndex(settings, defaultMedia);
+		BPopUpMenu* paperMenu = new BPopUpMenu("Paper");
+		paperMenu->SetRadioMode(true);
+		for (size_t i = 0; i < sizeof(kPaperPresets) / sizeof(kPaperPresets[0]); ++i) {
+			BMessage* m = new BMessage(kMsgPaperChanged);
+			m->AddInt32("index", static_cast<int32>(i));
+			BMenuItem* item = new BMenuItem(kPaperPresets[i].label, m);
+			paperMenu->AddItem(item);
+			if (i == selectedPaper)
+				item->SetMarked(true);
+		}
+		fPaperField = new BMenuField("paper_size", "Paper size:", paperMenu);
+
+		int32 orientation = 0;
+		settings->FindInt32("orientation", &orientation);
+		BPopUpMenu* orientMenu = new BPopUpMenu("Orientation");
+		orientMenu->SetRadioMode(true);
+		BMenuItem* portraitItem = new BMenuItem("Portrait", new BMessage(kMsgOrientChanged));
+		BMenuItem* landscapeItem = new BMenuItem("Landscape", new BMessage(kMsgOrientChanged));
+		orientMenu->AddItem(portraitItem);
+		orientMenu->AddItem(landscapeItem);
+		if (orientation == 1)
+			landscapeItem->SetMarked(true);
+		else
+			portraitItem->SetMarked(true);
+		fOrientField = new BMenuField("orientation", "Orientation:", orientMenu);
+
+		int32 dpi = defaultDpi;
+		if (settings->FindInt32("xres", &dpi) != B_OK) {
+			int64 x64 = 0;
+			if (settings->FindInt64("xres", &x64) == B_OK)
+				dpi = static_cast<int32>(x64);
+		}
+		if (dpi != 600)
+			dpi = 300;
+		BPopUpMenu* dpiMenu = new BPopUpMenu("Resolution");
+		dpiMenu->SetRadioMode(true);
+		BMenuItem* dpi300 = new BMenuItem("300 DPI (Standard)", nullptr);
+		BMenuItem* dpi600 = new BMenuItem("600 DPI (High)", nullptr);
+		dpiMenu->AddItem(dpi300);
+		dpiMenu->AddItem(dpi600);
+		if (dpi == 600)
+			dpi600->SetMarked(true);
+		else
+			dpi300->SetMarked(true);
+		fDpiField = new BMenuField("resolution", "Resolution:", dpiMenu);
+
+		float scaleVal = 100.0f;
+		settings->FindFloat("scale", &scaleVal);
+		if (scaleVal <= 0.0f || scaleVal > 400.0f)
+			scaleVal = 100.0f;
+		BString scaleStr;
+		scaleStr << static_cast<int32>(std::round(scaleVal));
+		fScaleControl = new BTextControl("scale", "Scale (%):", scaleStr.String(), nullptr);
+
+		BButton* cancelBtn = new BButton("cancel", "Cancel", new BMessage(kMsgCancel));
+		BButton* okBtn = new BButton("ok", "OK", new BMessage(kMsgOk));
+		okBtn->MakeDefault(true);
+
+		BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+			.SetInsets(B_USE_WINDOW_SPACING)
+			.AddGrid(B_USE_DEFAULT_SPACING, B_USE_HALF_ITEM_SPACING)
+				.Add(fPaperField->CreateLabelLayoutItem(), 0, 0)
+				.Add(fPaperField->CreateMenuBarLayoutItem(), 1, 0)
+				.Add(fOrientField->CreateLabelLayoutItem(), 0, 1)
+				.Add(fOrientField->CreateMenuBarLayoutItem(), 1, 1)
+				.Add(fDpiField->CreateLabelLayoutItem(), 0, 2)
+				.Add(fDpiField->CreateMenuBarLayoutItem(), 1, 2)
+				.Add(fScaleControl->CreateLabelLayoutItem(), 0, 3)
+				.Add(fScaleControl->CreateTextViewLayoutItem(), 1, 3)
+			.End()
+			.Add(new BSeparatorView(B_HORIZONTAL))
+			.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
+				.AddGlue()
+				.Add(cancelBtn)
+				.Add(okBtn)
+			.End();
+
+		CenterOnScreen();
+	}
+
+	~AirPrintPageSetupWindow() override
+	{
+		if (fDoneSem >= 0)
+			delete_sem(fDoneSem);
+	}
+
+	status_t Go()
+	{
+		Show();
+		while (acquire_sem(fDoneSem) == B_INTERRUPTED) {
+		}
+		status_t res = fResult;
+		Lock();
+		Quit();
+		return res;
+	}
+
+	bool QuitRequested() override
+	{
+		fResult = B_CANCEL;
+		release_sem(fDoneSem);
+		return false;
+	}
+
+	void MessageReceived(BMessage* msg) override
+	{
+		switch (msg->what) {
+			case kMsgOk:
+				ApplyToMessage();
+				fResult = B_OK;
+				release_sem(fDoneSem);
+				break;
+			case kMsgCancel:
+				fResult = B_CANCEL;
+				release_sem(fDoneSem);
+				break;
+			default:
+				BWindow::MessageReceived(msg);
+				break;
+		}
+	}
+
+private:
+	enum {
+		kMsgOk = 'apok',
+		kMsgCancel = 'apcn',
+		kMsgPaperChanged = 'appp',
+		kMsgOrientChanged = 'apor',
+	};
+
+	void ApplyToMessage()
+	{
+		int32 paperIdx = 0;
+		if (BMenuItem* marked = fPaperField->Menu()->FindMarked())
+			paperIdx = fPaperField->Menu()->IndexOf(marked);
+		if (paperIdx < 0
+			|| paperIdx >= static_cast<int32>(sizeof(kPaperPresets) / sizeof(kPaperPresets[0]))) {
+			paperIdx = 0;
+		}
+		const PaperPreset& preset = kPaperPresets[paperIdx];
+
+		int32 orientation = 0;
+		if (BMenuItem* marked = fOrientField->Menu()->FindMarked())
+			orientation = fOrientField->Menu()->IndexOf(marked) == 1 ? 1 : 0;
+
+		int32 dpi = 300;
+		if (BMenuItem* marked = fDpiField->Menu()->FindMarked())
+			dpi = fDpiField->Menu()->IndexOf(marked) == 1 ? 600 : 300;
+
+		float scale = static_cast<float>(std::atoi(fScaleControl->Text()));
+		if (scale < 10.0f || scale > 400.0f)
+			scale = 100.0f;
+
+		float w = (orientation == 1) ? preset.heightPt : preset.widthPt;
+		float h = (orientation == 1) ? preset.widthPt : preset.heightPt;
+		BRect paperRect(0.0f, 0.0f, w, h);
+		BRect printableRect(12.0f, 12.0f, w - 12.0f, h - 12.0f);
+
+		ReplaceRect(fSettings, "paper_rect", paperRect);
+		ReplaceRect(fSettings, "printable_rect", printableRect);
+		ReplaceInt32(fSettings, "orientation", orientation);
+		ReplaceInt32(fSettings, "xres", dpi);
+		ReplaceInt32(fSettings, "yres", dpi);
+		ReplaceFloat(fSettings, "scale", scale);
+		ReplaceString(fSettings, kAttrAirPrintMedia, preset.ippMedia);
+		fSettings->what = 'okok';
+	}
+
+	BMessage* fSettings;
+	sem_id fDoneSem;
+	status_t fResult;
+	BMenuField* fPaperField;
+	BMenuField* fOrientField;
+	BMenuField* fDpiField;
+	BTextControl* fScaleControl;
+};
+
+class AirPrintJobSetupWindow : public BWindow {
+public:
+	AirPrintJobSetupWindow(const BString& printerName, BMessage* settings,
+		bool defaultColor, const BString& defaultDuplex)
+		:
+		BWindow(BRect(0, 0, 340, 230), "Print Setup",
+			B_TITLED_WINDOW_LOOK, B_MODAL_APP_WINDOW_FEEL,
+			B_NOT_RESIZABLE | B_NOT_MINIMIZABLE | B_NOT_ZOOMABLE
+				| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
+		fSettings(settings),
+		fDoneSem(create_sem(0, "airprint_job_setup")),
+		fResult(B_CANCEL)
+	{
+		if (!printerName.IsEmpty()) {
+			BString title(printerName);
+			title << " — Job Setup";
+			SetTitle(title.String());
+		}
+
+		int32 firstPage = 1;
+		int32 lastPage = std::numeric_limits<int32>::max();
+		settings->FindInt32("first_page", &firstPage);
+		settings->FindInt32("last_page", &lastPage);
+		bool allPages = (firstPage <= 1 && lastPage == std::numeric_limits<int32>::max());
+
+		fAllRadio = new BRadioButton("all_pages", "All pages", new BMessage(kMsgRangeToggle));
+		fRangeRadio = new BRadioButton("range_pages", "Page range:", new BMessage(kMsgRangeToggle));
+		fAllRadio->SetValue(allPages ? B_CONTROL_ON : B_CONTROL_OFF);
+		fRangeRadio->SetValue(allPages ? B_CONTROL_OFF : B_CONTROL_ON);
+
+		BString fromStr, toStr;
+		fromStr << (firstPage > 0 ? firstPage : 1);
+		toStr << (lastPage < 100000 && lastPage >= firstPage ? lastPage : 1);
+		fFromControl = new BTextControl("from", "From:", fromStr.String(), nullptr);
+		fToControl = new BTextControl("to", "To:", toStr.String(), nullptr);
+		fFromControl->SetEnabled(!allPages);
+		fToControl->SetEnabled(!allPages);
+
+		int32 copies = 1;
+		settings->FindInt32("copies", &copies);
+		if (copies < 1 || copies > 999)
+			copies = 1;
+		BString copiesStr;
+		copiesStr << copies;
+		fCopiesControl = new BTextControl("copies", "Copies:", copiesStr.String(), nullptr);
+
+		bool color = defaultColor;
+		settings->FindBool(kAttrAirPrintColor, &color);
+		BPopUpMenu* colorMenu = new BPopUpMenu("Color");
+		colorMenu->SetRadioMode(true);
+		BMenuItem* colorItem = new BMenuItem("Color", nullptr);
+		BMenuItem* monoItem = new BMenuItem("Black & White", nullptr);
+		colorMenu->AddItem(colorItem);
+		colorMenu->AddItem(monoItem);
+		if (color)
+			colorItem->SetMarked(true);
+		else
+			monoItem->SetMarked(true);
+		fColorField = new BMenuField("color_mode", "Color:", colorMenu);
+
+		BString duplex(defaultDuplex);
+		settings->FindString(kAttrAirPrintDuplex, &duplex);
+		BPopUpMenu* duplexMenu = new BPopUpMenu("Duplex");
+		duplexMenu->SetRadioMode(true);
+		BMenuItem* dOff = new BMenuItem("One-sided", nullptr);
+		BMenuItem* dLong = new BMenuItem("Two-sided (Long edge)", nullptr);
+		BMenuItem* dShort = new BMenuItem("Two-sided (Short edge)", nullptr);
+		duplexMenu->AddItem(dOff);
+		duplexMenu->AddItem(dLong);
+		duplexMenu->AddItem(dShort);
+		if (duplex == "two_sided_long_edge")
+			dLong->SetMarked(true);
+		else if (duplex == "two_sided_short_edge")
+			dShort->SetMarked(true);
+		else
+			dOff->SetMarked(true);
+		fDuplexField = new BMenuField("duplex_mode", "Two-sided:", duplexMenu);
+
+		BButton* cancelBtn = new BButton("cancel", "Cancel", new BMessage(kMsgCancel));
+		BButton* okBtn = new BButton("ok", "OK", new BMessage(kMsgOk));
+		okBtn->MakeDefault(true);
+
+		BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+			.SetInsets(B_USE_WINDOW_SPACING)
+			.Add(fAllRadio)
+			.Add(fRangeRadio)
+			.AddGrid(B_USE_DEFAULT_SPACING, B_USE_HALF_ITEM_SPACING)
+				.Add(fFromControl->CreateLabelLayoutItem(), 0, 0)
+				.Add(fFromControl->CreateTextViewLayoutItem(), 1, 0)
+				.Add(fToControl->CreateLabelLayoutItem(), 0, 1)
+				.Add(fToControl->CreateTextViewLayoutItem(), 1, 1)
+				.Add(fCopiesControl->CreateLabelLayoutItem(), 0, 2)
+				.Add(fCopiesControl->CreateTextViewLayoutItem(), 1, 2)
+				.Add(fColorField->CreateLabelLayoutItem(), 0, 3)
+				.Add(fColorField->CreateMenuBarLayoutItem(), 1, 3)
+				.Add(fDuplexField->CreateLabelLayoutItem(), 0, 4)
+				.Add(fDuplexField->CreateMenuBarLayoutItem(), 1, 4)
+			.End()
+			.Add(new BSeparatorView(B_HORIZONTAL))
+			.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
+				.AddGlue()
+				.Add(cancelBtn)
+				.Add(okBtn)
+			.End();
+
+		CenterOnScreen();
+	}
+
+	~AirPrintJobSetupWindow() override
+	{
+		if (fDoneSem >= 0)
+			delete_sem(fDoneSem);
+	}
+
+	status_t Go()
+	{
+		Show();
+		while (acquire_sem(fDoneSem) == B_INTERRUPTED) {
+		}
+		status_t res = fResult;
+		Lock();
+		Quit();
+		return res;
+	}
+
+	bool QuitRequested() override
+	{
+		fResult = B_CANCEL;
+		release_sem(fDoneSem);
+		return false;
+	}
+
+	void MessageReceived(BMessage* msg) override
+	{
+		switch (msg->what) {
+			case kMsgRangeToggle: {
+				bool useRange = (fRangeRadio->Value() == B_CONTROL_ON);
+				fFromControl->SetEnabled(useRange);
+				fToControl->SetEnabled(useRange);
+				break;
+			}
+			case kMsgOk:
+				ApplyToMessage();
+				fResult = B_OK;
+				release_sem(fDoneSem);
+				break;
+			case kMsgCancel:
+				fResult = B_CANCEL;
+				release_sem(fDoneSem);
+				break;
+			default:
+				BWindow::MessageReceived(msg);
+				break;
+		}
+	}
+
+private:
+	enum {
+		kMsgOk = 'ajok',
+		kMsgCancel = 'ajcn',
+		kMsgRangeToggle = 'ajrg',
+	};
+
+	void ApplyToMessage()
+	{
+		int32 firstPage = 1;
+		int32 lastPage = std::numeric_limits<int32>::max();
+		if (fRangeRadio->Value() == B_CONTROL_ON) {
+			firstPage = std::atoi(fFromControl->Text());
+			lastPage = std::atoi(fToControl->Text());
+			if (firstPage < 1)
+				firstPage = 1;
+			if (lastPage < firstPage)
+				lastPage = firstPage;
+		}
+
+		int32 copies = std::atoi(fCopiesControl->Text());
+		if (copies < 1)
+			copies = 1;
+		if (copies > 999)
+			copies = 999;
+
+		bool color = true;
+		if (BMenuItem* marked = fColorField->Menu()->FindMarked())
+			color = (fColorField->Menu()->IndexOf(marked) == 0);
+
+		const char* duplex = "one_sided";
+		if (BMenuItem* marked = fDuplexField->Menu()->FindMarked()) {
+			int32 idx = fDuplexField->Menu()->IndexOf(marked);
+			if (idx == 1)
+				duplex = "two_sided_long_edge";
+			else if (idx == 2)
+				duplex = "two_sided_short_edge";
+		}
+
+		ReplaceInt32(fSettings, "first_page", firstPage);
+		ReplaceInt32(fSettings, "last_page", lastPage);
+		ReplaceInt32(fSettings, "copies", copies);
+		ReplaceBool(fSettings, kAttrAirPrintColor, color);
+		ReplaceString(fSettings, kAttrAirPrintDuplex, duplex);
+		fSettings->what = 'okok';
+	}
+
+	BMessage* fSettings;
+	sem_id fDoneSem;
+	status_t fResult;
+	BRadioButton* fAllRadio;
+	BRadioButton* fRangeRadio;
+	BTextControl* fFromControl;
+	BTextControl* fToControl;
+	BTextControl* fCopiesControl;
+	BMenuField* fColorField;
+	BMenuField* fDuplexField;
+};
+
 extern "C" _EXPORT char*
 add_printer(char* printerName)
 {
@@ -269,56 +783,100 @@ add_printer(char* printerName)
 extern "C" _EXPORT BMessage*
 default_settings(BNode* spoolDir)
 {
-	// Standard A4 default (595 x 842 pt) with 12 pt printable margins at 300 DPI
 	int32 dpi = 300;
+	BString media("iso_a4_210x297mm");
 	if (spoolDir != nullptr) {
 		int32 attrDpi = 300;
 		if (spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &attrDpi, sizeof(attrDpi))
 				== static_cast<ssize_t>(sizeof(attrDpi))) {
 			dpi = attrDpi;
 		}
+		spoolDir->ReadAttrString(kAttrAirPrintMedia, &media);
 	}
 	if (dpi < 72 || dpi > 2400)
 		dpi = 300;
 
+	const PaperPreset& preset = PresetForMedia(media);
 	BMessage* settings = new BMessage('okok');
-	settings->AddInt64("xres", dpi);
-	settings->AddInt64("yres", dpi);
-	settings->AddRect("paper_rect", BRect(0, 0, 595, 842));
-	settings->AddRect("printable_rect", BRect(12, 12, 583, 830));
+	settings->AddInt32("xres", dpi);
+	settings->AddInt32("yres", dpi);
+	settings->AddRect("paper_rect", BRect(0.0f, 0.0f, preset.widthPt, preset.heightPt));
+	settings->AddRect("printable_rect",
+		BRect(12.0f, 12.0f, preset.widthPt - 12.0f, preset.heightPt - 12.0f));
 	settings->AddInt32("orientation", 0);
 	settings->AddInt32("copies", 1);
 	settings->AddFloat("scale", 100.0f);
+	settings->AddString(kAttrAirPrintMedia, preset.ippMedia);
 	return settings;
 }
 
 extern "C" _EXPORT BMessage*
 config_page(BNode* spoolDir, BMessage* msg)
 {
-	if (msg == nullptr)
-		return default_settings(spoolDir);
-	BMessage* copy = new BMessage(*msg);
-	copy->what = 'okok';
-	if (!copy->HasRect("paper_rect"))
-		copy->AddRect("paper_rect", BRect(0, 0, 595, 842));
-	if (!copy->HasRect("printable_rect"))
-		copy->AddRect("printable_rect", BRect(12, 12, 583, 830));
-	return copy;
+	try {
+		BString printerName, defaultMedia("iso_a4_210x297mm");
+		int32 defaultDpi = 300;
+		if (spoolDir != nullptr) {
+			spoolDir->ReadAttrString("Printer Name", &printerName);
+			spoolDir->ReadAttrString(kAttrAirPrintMedia, &defaultMedia);
+			int32 attrDpi = 300;
+			if (spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &attrDpi, sizeof(attrDpi))
+					== static_cast<ssize_t>(sizeof(attrDpi))) {
+				defaultDpi = attrDpi;
+			}
+		}
+		LogAddon("INFO", "config_page opened for '%s'", printerName.String());
+
+		BMessage* copy = (msg != nullptr) ? new BMessage(*msg) : default_settings(spoolDir);
+		AirPrintPageSetupWindow* win = new AirPrintPageSetupWindow(
+			printerName, copy, defaultMedia, defaultDpi);
+		if (win->Go() != B_OK) {
+			delete copy;
+			return nullptr;
+		}
+		return copy;
+	} catch (...) {
+		return nullptr;
+	}
 }
 
 extern "C" _EXPORT BMessage*
 config_job(BNode* spoolDir, BMessage* msg)
 {
-	BMessage* copy = config_page(spoolDir, msg);
-	// Haiku BPrintJob::_HandlePrintSetup() requires first_page and last_page
-	// to succeed; otherwise ConfigJob() returns B_ERROR.
-	if (!copy->HasInt32("first_page"))
-		copy->AddInt32("first_page", 1);
-	if (!copy->HasInt32("last_page"))
-		copy->AddInt32("last_page", std::numeric_limits<int32>::max());
-	if (!copy->HasInt32("copies"))
-		copy->AddInt32("copies", 1);
-	return copy;
+	try {
+		BString printerName, defaultDuplex("one_sided");
+		bool defaultColor = true;
+		if (spoolDir != nullptr) {
+			spoolDir->ReadAttrString("Printer Name", &printerName);
+			spoolDir->ReadAttrString(kAttrAirPrintDuplex, &defaultDuplex);
+			bool attrColor = true;
+			if (spoolDir->ReadAttr(kAttrAirPrintColor, B_BOOL_TYPE, 0, &attrColor,
+					sizeof(attrColor)) == static_cast<ssize_t>(sizeof(attrColor))) {
+				defaultColor = attrColor;
+			}
+		}
+		LogAddon("INFO", "config_job opened for '%s'", printerName.String());
+
+		BMessage* copy = (msg != nullptr) ? new BMessage(*msg) : default_settings(spoolDir);
+		if (!copy->HasRect("paper_rect")) {
+			BMessage* def = default_settings(spoolDir);
+			BRect r;
+			if (def->FindRect("paper_rect", &r) == B_OK)
+				copy->AddRect("paper_rect", r);
+			if (def->FindRect("printable_rect", &r) == B_OK)
+				copy->AddRect("printable_rect", r);
+			delete def;
+		}
+		AirPrintJobSetupWindow* win = new AirPrintJobSetupWindow(
+			printerName, copy, defaultColor, defaultDuplex);
+		if (win->Go() != B_OK) {
+			delete copy;
+			return nullptr;
+		}
+		return copy;
+	} catch (...) {
+		return nullptr;
+	}
 }
 
 struct SpoolPageInfo {
@@ -407,8 +965,21 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 		LogAddon("ERROR", "failed to index Haiku print spool file");
 		return result;
 	}
-	LogAddon("INFO", "take_job start: target=%s:%u tls=%d pages=%zu",
-		target.ip.c_str(), static_cast<unsigned>(target.port), target.useTls ? 1 : 0, pages.size());
+
+	// Honor per-job user selections from Page Setup / Job Setup dialogs
+	bool jobColor = color;
+	if (jobSettings.FindBool(kAttrAirPrintColor, &jobColor) == B_OK)
+		color = jobColor;
+	BString jobDuplex;
+	if (jobSettings.FindString(kAttrAirPrintDuplex, &jobDuplex) == B_OK && !jobDuplex.IsEmpty())
+		duplex = jobDuplex.String();
+	BString jobMedia;
+	if (jobSettings.FindString(kAttrAirPrintMedia, &jobMedia) == B_OK && !jobMedia.IsEmpty())
+		mediaName = jobMedia.String();
+
+	LogAddon("INFO", "take_job start: target=%s:%u tls=%d pages=%zu media=%s color=%d",
+		target.ip.c_str(), static_cast<unsigned>(target.port), target.useTls ? 1 : 0,
+		pages.size(), mediaName.c_str(), color ? 1 : 0);
 
 	int32 xdpi = static_cast<int32>(defaultDpi);
 	if (jobSettings.FindInt32("xres", &xdpi) != B_OK) {
@@ -485,6 +1056,7 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 	std::string reply;
 	if (!WriteIpcFrame(fd, submitJson) || !ReadIpcFrame(fd, reply)
 		|| reply.find("\"status\":\"ready_for_pages\"") == std::string::npos) {
+		LogAddon("ERROR", "daemon rejected submit_raster_job: %s", reply.c_str());
 		close(fd);
 		return result;
 	}
