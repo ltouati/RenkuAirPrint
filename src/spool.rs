@@ -150,6 +150,133 @@ pub fn choose_default_dpi(printer: &SavedPrinter) -> i32 {
         .unwrap_or(300)
 }
 
+/// Computes full media-matched page dimensions in pixels `(width_px, height_px)`
+/// for a given printer and DPI (defaulting to A4 `210x297mm` -> `2480x3508` at 300 DPI).
+pub fn test_page_dimensions_px(printer: &SavedPrinter, dpi: u32) -> (u32, u32) {
+    let dpi_u64 = u64::from(dpi.clamp(72, 600));
+    let (w_hmm, h_hmm) = printer
+        .capabilities
+        .as_ref()
+        .map(|caps| {
+            if let Some(def) = &caps.default_media
+                && let Some(ms) = caps.media_sizes.iter().find(|m| &m.name == def)
+            {
+                return (ms.width_hundredths_mm, ms.height_hundredths_mm);
+            }
+            if caps
+                .default_media
+                .as_deref()
+                .is_some_and(|m| m.contains("letter"))
+            {
+                return (21_590, 27_940);
+            }
+            (21_000, 29_700)
+        })
+        .unwrap_or((21_000, 29_700));
+    let w_px = ((w_hmm.max(1000) as u64 * dpi_u64 + 1270) / 2540).clamp(300, 4960) as u32;
+    let h_px = ((h_hmm.max(1000) as u64 * dpi_u64 + 1270) / 2540).clamp(300, 7016) as u32;
+    (w_px, h_px)
+}
+
+/// Renders a full-page AirPrint test page matching the printer's exact media size
+/// with margins, header banner, and color/grayscale calibration bars.
+pub fn render_test_page(width_px: u32, height_px: u32, color_mode: ColorMode) -> Vec<u8> {
+    let w = width_px as usize;
+    let h = height_px as usize;
+    let margin_x = (w / 10).max(24);
+    let margin_y = (h / 12).max(24);
+    let inner_right = w.saturating_sub(margin_x);
+    let inner_bottom = h.saturating_sub(margin_y);
+    let banner_top = margin_y + (h / 40);
+    let banner_bot = banner_top + (h / 10);
+    let bars_top = banner_bot + (h / 20);
+    let bars_bot = bars_top + (h / 12);
+    let border_t = (w / 300).max(4);
+
+    match color_mode {
+        ColorMode::Color => {
+            let mut pixels = vec![0xFFu8; w * h * 3];
+            let set_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, rgb: [u8; 3]| {
+                for y in y0.min(h)..y1.min(h) {
+                    let row_off = y * w * 3;
+                    for x in x0.min(w)..x1.min(w) {
+                        let idx = row_off + x * 3;
+                        buf[idx] = rgb[0];
+                        buf[idx + 1] = rgb[1];
+                        buf[idx + 2] = rgb[2];
+                    }
+                }
+            };
+            // Outer frame inside safe margins
+            set_rect(&mut pixels, margin_x, margin_y, inner_right, margin_y + border_t, [0x33, 0x66, 0x98]);
+            set_rect(&mut pixels, margin_x, inner_bottom.saturating_sub(border_t), inner_right, inner_bottom, [0x33, 0x66, 0x98]);
+            set_rect(&mut pixels, margin_x, margin_y, margin_x + border_t, inner_bottom, [0x33, 0x66, 0x98]);
+            set_rect(&mut pixels, inner_right.saturating_sub(border_t), margin_y, inner_right, inner_bottom, [0x33, 0x66, 0x98]);
+
+            // RenkuOS steel-blue header bar + Haiku gold accent stripe
+            let bx0 = margin_x + border_t * 4;
+            let bx1 = inner_right.saturating_sub(border_t * 4);
+            set_rect(&mut pixels, bx0, banner_top, bx1, banner_bot, [0x33, 0x66, 0x98]);
+            set_rect(&mut pixels, bx0, banner_bot, bx1, banner_bot + (h / 80).max(8), [0xFF, 0xCB, 0x00]);
+
+            // CMYK + RGB calibration blocks
+            let swatches: [[u8; 3]; 6] = [
+                [0x1A, 0x1C, 0x20], // Black
+                [0x00, 0xA4, 0xE4], // Cyan
+                [0xD8, 0x1B, 0x60], // Magenta
+                [0xF5, 0xC4, 0x00], // Yellow
+                [0x22, 0x99, 0x54], // Green
+                [0x33, 0x66, 0x98], // Renku Blue
+            ];
+            let span = bx1.saturating_sub(bx0);
+            let cell = span / swatches.len();
+            let gap = (cell / 10).max(6);
+            for (i, rgb) in swatches.iter().enumerate() {
+                let x0 = bx0 + i * cell;
+                let x1 = (x0 + cell).saturating_sub(gap);
+                set_rect(&mut pixels, x0, bars_top, x1, bars_bot, *rgb);
+            }
+
+            // Horizontal alignment rules
+            let mut ry = bars_bot + (h / 16);
+            for step in 0..5 {
+                let shade = (40 + step * 35) as u8;
+                set_rect(&mut pixels, bx0, ry, bx1, ry + (border_t * 2), [shade, shade, shade]);
+                ry += h / 18;
+            }
+            pixels
+        }
+        ColorMode::Monochrome => {
+            let mut pixels = vec![0xFFu8; w * h];
+            let set_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, g: u8| {
+                for y in y0.min(h)..y1.min(h) {
+                    let row_off = y * w;
+                    for x in x0.min(w)..x1.min(w) {
+                        buf[row_off + x] = g;
+                    }
+                }
+            };
+            set_rect(&mut pixels, margin_x, margin_y, inner_right, margin_y + border_t, 0x20);
+            set_rect(&mut pixels, margin_x, inner_bottom.saturating_sub(border_t), inner_right, inner_bottom, 0x20);
+            set_rect(&mut pixels, margin_x, margin_y, margin_x + border_t, inner_bottom, 0x20);
+            set_rect(&mut pixels, inner_right.saturating_sub(border_t), margin_y, inner_right, inner_bottom, 0x20);
+
+            let bx0 = margin_x + border_t * 4;
+            let bx1 = inner_right.saturating_sub(border_t * 4);
+            set_rect(&mut pixels, bx0, banner_top, bx1, banner_bot, 0x30);
+            let span = bx1.saturating_sub(bx0);
+            let cell = span / 6;
+            let gap = (cell / 10).max(6);
+            for i in 0..6 {
+                let x0 = bx0 + i * cell;
+                let x1 = (x0 + cell).saturating_sub(gap);
+                set_rect(&mut pixels, x0, bars_top, x1, bars_bot, (i * 40) as u8);
+            }
+            pixels
+        }
+    }
+}
+
 /// Registers a saved AirPrint printer as a native RenkuOS printer spool directory
 /// (watched live by `print_server`) using `/bin/addattr` on Haiku.
 pub fn register_haiku_printer_folder(
@@ -209,11 +336,14 @@ pub fn register_haiku_printer_folder(
         // Haiku BNodeInfo::GetType() requires B_MIME_STRING_TYPE ("mime"), not plain string!
         run_addattr(addattr, "mime", "BEOS:TYPE", "application/x-vnd.Be.printer", dir_str)?;
 
+        // Keep "transport" empty (matching Haiku's built-in Preview printer) so
+        // print_server invokes our add-ons/Print/AirPrint driver directly without
+        // requiring a separate Print/transport add-on.
         let str_attrs: [(&str, &str); 11] = [
             ("Driver Name", "AirPrint"),
             ("Printer Name", &folder_name),
             ("Comments", &model),
-            ("transport", "AirPrint"),
+            ("transport", ""),
             ("transport_address", &ipp_uri),
             ("connection", "Network"),
             ("be:airprint_ip", &ip_str),
@@ -322,5 +452,30 @@ mod tests {
         unregister_haiku_printer_folder(&root, "Office HP").expect("unregister");
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn computes_full_media_test_page_dimensions_and_renders_valid_buffer() {
+        let printer = SavedPrinter {
+            id: "hp".into(),
+            name: "HP".into(),
+            model: "HP DeskJet".into(),
+            target: renku_airprintd::ipc::PrinterTarget {
+                ip: std::net::Ipv4Addr::new(192, 168, 86, 38),
+                port: 631,
+                host_header: "hp.local".into(),
+                resource_path: "/ipp/print".into(),
+                use_tls: true,
+                instance_name: None,
+                uuid: None,
+            },
+            capabilities: None,
+        };
+        let (w, h) = test_page_dimensions_px(&printer, 300);
+        assert_eq!((w, h), (2480, 3508)); // exact A4 at 300 DPI
+        let rgb = render_test_page(320, 440, ColorMode::Color);
+        assert_eq!(rgb.len(), 320 * 440 * 3);
+        let gray = render_test_page(320, 440, ColorMode::Monochrome);
+        assert_eq!(gray.len(), 320 * 440);
     }
 }

@@ -88,6 +88,18 @@ fn urf_round_trips_rgb24_and_gray8_multi_page_documents_bit_exact() {
     assert_eq!(&bytes[0..8], URF_MAGIC);
     assert_eq!(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 2);
 
+    // Verify Apple URF page header matches CUPS rastertopwg:
+    // page 1: bpp=24, cs=1 (sRGB), duplex=3 (TwoSidedLongEdge)
+    assert_eq!(bytes[12], 24);
+    assert_eq!(bytes[13], 1);
+    assert_eq!(bytes[14], 3);
+
+    // Ensure standard PackBits without 0x80 white-EOL (compatible with HP DeskJet firmware)
+    let p1_stream = &bytes[12 + 32..];
+    // First 10 lines (y=0..10) of synthetic_rgb_page are pure white: repeat-line 9 (=10 lines) + 0x7F (128 white px), NOT 0x80
+    assert_eq!(p1_stream[0], 9);
+    assert_eq!(p1_stream[1], 0x7F);
+
     let decoded = decode_urf_pages(&bytes).expect("decode URF");
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].0, spec1);

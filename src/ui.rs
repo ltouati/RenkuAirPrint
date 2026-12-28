@@ -10,7 +10,8 @@ use gpui::{
 use renku_airprint::i18n::Catalog;
 use renku_airprint::spool::{
     choose_default_dpi, format_fingerprint_lines, haiku_printers_dir,
-    register_haiku_printer_folder, slugify_printer_id, unregister_haiku_printer_folder,
+    register_haiku_printer_folder, render_test_page, slugify_printer_id, test_page_dimensions_px,
+    unregister_haiku_printer_folder,
 };
 use renku_airprintd::client::AirPrintClient;
 use renku_airprintd::ipc::{
@@ -572,8 +573,7 @@ impl AirPrintView {
                 })
                 .unwrap_or(ColorMode::Color);
             let dpi = choose_default_dpi(&printer).clamp(72, 600) as u32;
-            let width_px = 300u32;
-            let height_px = 200u32;
+            let (width_px, height_px) = test_page_dimensions_px(&printer, dpi);
             let hdr = RasterPageHeader {
                 width_px,
                 height_px,
@@ -581,29 +581,7 @@ impl AirPrintView {
                 color_mode,
                 duplex: DuplexMode::OneSided,
             };
-            let pixels = match color_mode {
-                ColorMode::Color => {
-                    let mut p = vec![0xFFu8; (width_px * height_px * 3) as usize];
-                    for y in 20..52 {
-                        for x in 24..276 {
-                            let idx = ((y * width_px + x) * 3) as usize;
-                            p[idx] = 0x33;
-                            p[idx + 1] = 0x66;
-                            p[idx + 2] = 0x98;
-                        }
-                    }
-                    p
-                }
-                ColorMode::Monochrome => {
-                    let mut p = vec![0xFFu8; (width_px * height_px) as usize];
-                    for y in 20..52 {
-                        for x in 24..276 {
-                            p[(y * width_px + x) as usize] = 0x40;
-                        }
-                    }
-                    p
-                }
-            };
+            let pixels = render_test_page(width_px, height_px, color_mode);
             let ticket = SubmitTicket {
                 job_name: "RenkuOS AirPrint Test Page".into(),
                 user_name: std::env::var("USER").unwrap_or_else(|_| "user".into()),

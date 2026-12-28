@@ -45,10 +45,12 @@ impl<W: Write> UrfEncoder<W> {
             ColorMode::Monochrome => (8, 0), // W8 sGray
             ColorMode::Color => (24, 1),     // SRGB24
         };
+        // Apple URF (UNIRAST) duplex values verified against CUPS rastertopwg:
+        //   1 = no duplex (one-sided), 2 = short-edge, 3 = long-edge.
         let duplex: u8 = match spec.duplex {
-            DuplexMode::OneSided => 0,
-            DuplexMode::TwoSidedLongEdge => 1,
+            DuplexMode::OneSided => 1,
             DuplexMode::TwoSidedShortEdge => 2,
+            DuplexMode::TwoSidedLongEdge => 3,
         };
         let mut hdr = [0u8; URF_PAGE_HEADER_BYTES];
         hdr[0] = bpp_bits;
@@ -62,13 +64,15 @@ impl<W: Write> UrfEncoder<W> {
         self.writer
             .write_all(&hdr)
             .map_err(|e| format!("failed writing URF page header: {e}"))?;
+        // Use standard PackBits without 0x80 white-EOL (matching CUPS rastertopwg),
+        // since HP DeskJet/OfficeJet AirPrint firmware rejects or drops 0x80 opcodes.
         write_compressed_raster_lines(
             &mut self.writer,
             pixels,
             spec.width_px as usize,
             spec.height_px as usize,
             spec.bytes_per_pixel(),
-            true,
+            false,
         )?;
         self.written_pages += 1;
         Ok(())
@@ -107,8 +111,8 @@ pub fn decode_urf_pages(data: &[u8]) -> Result<Vec<(PageSpec, Vec<u8>)>, String>
         pos += URF_PAGE_HEADER_BYTES;
         let bpp_bits = hdr[0];
         let duplex = match hdr[2] {
-            1 => DuplexMode::TwoSidedLongEdge,
             2 => DuplexMode::TwoSidedShortEdge,
+            3 => DuplexMode::TwoSidedLongEdge,
             _ => DuplexMode::OneSided,
         };
         let color_mode = match bpp_bits {

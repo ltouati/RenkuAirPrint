@@ -525,6 +525,41 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
             let _ = write_frame(&mut stream, &resp);
         }
         AirPrintRequest::ListJobs => {
+            // Refresh active jobs from their printers so the Queue tab reflects live status.
+            let active: Vec<(u64, i32, PrinterTarget)> = state
+                .jobs
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .filter(|e| {
+                            matches!(e.record.state.as_str(), "pending" | "processing" | "submitted")
+                        })
+                        .filter_map(|e| {
+                            e.record
+                                .remote_job_id
+                                .map(|jid| (e.record.local_id, jid, e.target.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+            for (local_id, remote_id, target) in active {
+                if let Ok((ipp, _)) = state.resolve_endpoint(&target, false)
+                    && let Ok(st) = ipp.get_job_attributes(remote_id, &user)
+                    && let Ok(mut g) = state.jobs.lock()
+                    && let Some(entry) = g.iter_mut().find(|e| e.record.local_id == local_id)
+                {
+                    entry.record.state = match st.state {
+                        3 | 4 => "pending".into(),
+                        5 | 6 => "processing".into(),
+                        7 => "canceled".into(),
+                        8 => "aborted".into(),
+                        9 => "completed".into(),
+                        _ => entry.record.state.clone(),
+                    };
+                    entry.record.detail = st.state_reasons.join(", ");
+                }
+            }
             let jobs = state
                 .jobs
                 .lock()
@@ -783,10 +818,21 @@ fn handle_submit_raster_job(
     let doc_bytes = match encoded_doc {
         Ok(b) => b,
         Err(message) => {
+            log_error("airprintd", &format!("PDL encode failed: {message}"));
             let _ = write_frame(stream, &AirPrintResponse::Error { message });
             return;
         }
     };
+    log_info(
+        "airprintd",
+        &format!(
+            "encoded {} byte(s) as {} for {} (create_job={})",
+            doc_bytes.len(),
+            format.mime_type(),
+            target.ipp_uri(),
+            caps.supports_create_job
+        ),
+    );
 
     let ipp_ticket = JobTicket {
         job_name: ticket.job_name.clone(),
