@@ -9,6 +9,7 @@ use crate::ipc::{
     MAX_PAGE_HEIGHT_PX, MAX_PAGE_WIDTH_PX, PrinterTarget, RasterPageHeader, SubmitTicket,
     read_frame, write_frame,
 };
+use crate::log::{log_error, log_info, log_warn};
 use crate::store::{MAX_SAVED_PRINTERS, PrinterStore, valid_printer_id};
 use renku_ipp::client::IppClient;
 use renku_ipp::http::{
@@ -324,16 +325,52 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
             target,
             allow_first_use_tls,
         } => {
+            log_info(
+                "airprintd",
+                &format!(
+                    "probe_printer {} (ip={}:{}, tls={}, first_use={})",
+                    target.ipp_uri(),
+                    target.ip,
+                    target.port,
+                    target.use_tls,
+                    allow_first_use_tls
+                ),
+            );
             let resp = match state.resolve_endpoint(&target, allow_first_use_tls) {
                 Ok((ipp, tls_pinned)) => match ipp.get_printer_attributes() {
-                    Ok((capabilities, peer_cert_sha256)) => AirPrintResponse::Probed {
-                        capabilities,
-                        peer_cert_sha256,
-                        tls_pinned,
-                    },
-                    Err(message) => AirPrintResponse::Error { message },
+                    Ok((capabilities, peer_cert_sha256)) => {
+                        log_info(
+                            "airprintd",
+                            &format!(
+                                "probe_printer OK: '{}' ({}), formats={:?}, tls_pinned={}, has_cert={}",
+                                capabilities.name,
+                                capabilities.make_and_model,
+                                capabilities.document_formats,
+                                tls_pinned,
+                                peer_cert_sha256.is_some()
+                            ),
+                        );
+                        AirPrintResponse::Probed {
+                            capabilities,
+                            peer_cert_sha256,
+                            tls_pinned,
+                        }
+                    }
+                    Err(message) => {
+                        log_error(
+                            "airprintd",
+                            &format!("probe_printer IPP error for {}: {message}", target.ipp_uri()),
+                        );
+                        AirPrintResponse::Error { message }
+                    }
                 },
-                Err(message) => AirPrintResponse::Error { message },
+                Err(message) => {
+                    log_error(
+                        "airprintd",
+                        &format!("probe_printer resolve error for {}: {message}", target.ipp_uri()),
+                    );
+                    AirPrintResponse::Error { message }
+                }
             };
             let _ = write_frame(&mut stream, &resp);
         }
@@ -374,9 +411,16 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                             match next.save_atomic(&state.trust_path) {
                                 Ok(()) => {
                                     *guard = next;
+                                    log_info(
+                                        "airprintd",
+                                        &format!("trusted TLS certificate for key={printer_key}"),
+                                    );
                                     AirPrintResponse::Ok
                                 }
-                                Err(message) => AirPrintResponse::Error { message },
+                                Err(message) => {
+                                    log_error("airprintd", &format!("save trust store failed: {message}"));
+                                    AirPrintResponse::Error { message }
+                                }
                             }
                         }
                     }
@@ -404,14 +448,23 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                                 message: "maximum saved printers reached".into(),
                             }
                         } else {
+                            let saved_id = printer.id.clone();
+                            let saved_name = printer.name.clone();
                             let mut next = guard.clone();
                             next.printers.insert(printer.id.clone(), *printer);
                             match next.save_atomic(&state.printers_path) {
                                 Ok(()) => {
                                     *guard = next;
+                                    log_info(
+                                        "airprintd",
+                                        &format!("saved printer id={saved_id} ('{saved_name}')"),
+                                    );
                                     AirPrintResponse::Ok
                                 }
-                                Err(message) => AirPrintResponse::Error { message },
+                                Err(message) => {
+                                    log_error("airprintd", &format!("save printer failed: {message}"));
+                                    AirPrintResponse::Error { message }
+                                }
                             }
                         }
                     }
@@ -455,9 +508,13 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                         match next.save_atomic(&state.printers_path) {
                             Ok(()) => {
                                 *guard = next;
+                                log_info("airprintd", &format!("removed printer id={id}"));
                                 AirPrintResponse::Ok
                             }
-                            Err(message) => AirPrintResponse::Error { message },
+                            Err(message) => {
+                                log_error("airprintd", &format!("remove printer failed: {message}"));
+                                AirPrintResponse::Error { message }
+                            }
                         }
                     }
                     Err(_) => AirPrintResponse::Error {
@@ -610,10 +667,23 @@ fn handle_submit_raster_job(
     let (format, negotiated_color) = match pick_format_and_color(&caps, &ticket) {
         Ok(v) => v,
         Err(message) => {
+            log_error("airprintd", &format!("format negotiation failed: {message}"));
             let _ = write_frame(stream, &AirPrintResponse::Error { message });
             return;
         }
     };
+    log_info(
+        "airprintd",
+        &format!(
+            "submit_raster_job '{}' to {} ({} page(s), format={}, color={:?}, dpi={})",
+            ticket.job_name,
+            target.ipp_uri(),
+            page_count,
+            format.mime_type(),
+            negotiated_color,
+            ticket.dpi
+        ),
+    );
 
     if format == SelectedFormat::Jpeg && page_count > 1 {
         let _ = write_frame(
@@ -763,10 +833,21 @@ fn handle_submit_raster_job(
                 },
                 detail: status.state_reasons.join(", "),
             };
+            log_info(
+                "airprintd",
+                &format!(
+                    "job #{} submitted (remote_id={:?}, printer='{}', state='{}')",
+                    job.local_id, job.remote_job_id, job.printer_name, job.state
+                ),
+            );
             state.record_job(job.clone(), target);
             let _ = write_frame(stream, &AirPrintResponse::JobSubmitted { job });
         }
         Err(message) => {
+            log_warn(
+                "airprintd",
+                &format!("job #{local_id} submission failed: {message}"),
+            );
             let job = JobRecord {
                 local_id,
                 remote_job_id: None,

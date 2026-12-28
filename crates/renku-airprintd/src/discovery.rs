@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ipc::DiscoveredPrinter;
+use crate::log::log_info;
 use renku_mdns::cache::ResolvedService;
 use renku_mdns::client::{MdnsClient, browse_direct};
 use renku_mdns::wire::{SERVICE_IPP, SERVICE_IPPS, is_lan_ipv4, sanitize_display_name};
@@ -111,7 +112,7 @@ pub fn deduplicate_printers(printers: Vec<DiscoveredPrinter>) -> Vec<DiscoveredP
 pub fn discover_airprint_printers(budget: Duration) -> Vec<DiscoveredPrinter> {
     let clamped = budget.clamp(Duration::from_millis(80), Duration::from_millis(2500));
     let client = MdnsClient::default();
-    let resolved = if client.ping().is_ok() {
+    let (via_daemon, resolved) = if client.ping().is_ok() {
         let half = (clamped / 2).max(Duration::from_millis(40));
         let mut all = Vec::new();
         for svc in [SERVICE_IPPS, SERVICE_IPP] {
@@ -119,10 +120,28 @@ pub fn discover_airprint_printers(budget: Duration) -> Vec<DiscoveredPrinter> {
                 all.append(&mut list);
             }
         }
-        all
+        (true, all)
     } else {
-        browse_direct(&[SERVICE_IPPS, SERVICE_IPP], clamped)
+        (false, browse_direct(&[SERVICE_IPPS, SERVICE_IPP], clamped))
     };
     let printers: Vec<DiscoveredPrinter> = resolved.iter().filter_map(resolved_to_printer).collect();
-    deduplicate_printers(printers)
+    let dedup = deduplicate_printers(printers);
+    log_info(
+        "discovery",
+        &format!(
+            "discovered {} AirPrint printer(s) via {}",
+            dedup.len(),
+            if via_daemon { "renku-mdnsd" } else { "direct UDP mDNS" }
+        ),
+    );
+    for p in &dedup {
+        log_info(
+            "discovery",
+            &format!(
+                "  printer '{}' ({}) at {}:{} tls={} path={}",
+                p.name, p.model, p.ip, p.port, p.use_tls, p.resource_path
+            ),
+        );
+    }
+    dedup
 }

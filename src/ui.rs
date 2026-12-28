@@ -16,6 +16,7 @@ use renku_airprintd::client::AirPrintClient;
 use renku_airprintd::ipc::{
     DiscoveredPrinter, JobRecord, PrinterTarget, RasterPageHeader, SavedPrinter, SubmitTicket,
 };
+use renku_airprintd::log::{log_error, log_info};
 use renku_ipp::model::{ColorMode, DuplexMode, MarkerInfo, PrinterCapabilities, Resolution};
 use renku_kit::HaikuTheme;
 use std::net::Ipv4Addr;
@@ -146,6 +147,7 @@ impl AirPrintView {
         } else if launch.empty_mode {
             view.status_message = view.catalog.tr("No nearby printers found").to_string();
         } else {
+            log_info("ui", "AirPrint UI started; triggering initial network refresh");
             view.trigger_refresh(cx);
         }
 
@@ -373,6 +375,10 @@ impl AirPrintView {
                         self.spawn_finish_add_printer(*printer, caps, None);
                     }
                     Err(e) => {
+                        log_error(
+                            "ui",
+                            &format!("probe failed for '{}': {e}", printer.name),
+                        );
                         self.status_is_error = true;
                         self.status_message =
                             format!("{}: {e}", self.catalog.tr("Could not connect to printer"));
@@ -430,19 +436,21 @@ impl AirPrintView {
         let tx = self.tx.clone();
         let client = self.client.clone();
         std::thread::spawn(move || {
+            client.ensure_daemon_running();
             if let Ok(saved) = client.list_saved_printers() {
                 let _ = tx.send(BgEvent::SavedLoaded(saved));
             }
             if let Ok(jobs) = client.list_jobs() {
                 let _ = tx.send(BgEvent::JobsLoaded(jobs));
             }
-            match client.discover(Duration::from_millis(800)) {
+            match client.discover(Duration::from_millis(1200)) {
                 Ok(list) => {
                     let _ = tx.send(BgEvent::Discovered(list));
                 }
-                Err(_) => {
+                Err(e) => {
+                    log_error("ui", &format!("daemon discover failed ({e}); falling back to direct mDNS"));
                     let direct = renku_airprintd::discovery::discover_airprint_printers(
-                        Duration::from_millis(600),
+                        Duration::from_millis(800),
                     );
                     let _ = tx.send(BgEvent::Discovered(direct));
                 }
@@ -452,6 +460,13 @@ impl AirPrintView {
     }
 
     fn start_add_discovered(&mut self, printer: DiscoveredPrinter, cx: &mut Context<Self>) {
+        log_info(
+            "ui",
+            &format!(
+                "user clicked Add for '{}' ({}:{}, tls={})",
+                printer.name, printer.ip, printer.port, printer.use_tls
+            ),
+        );
         self.status_is_error = false;
         self.status_message = format!("{} {}...", self.catalog.tr("Connecting to"), printer.name);
         let target = PrinterTarget {
@@ -686,12 +701,19 @@ impl AirPrintView {
     }
 
     fn localized_marker_name<'a>(&'a self, name: &'a str) -> &'a str {
-        match name.to_ascii_lowercase().as_str() {
-            "black" => self.catalog.tr("Black"),
-            "cyan" => self.catalog.tr("Cyan"),
-            "magenta" => self.catalog.tr("Magenta"),
-            "yellow" => self.catalog.tr("Yellow"),
-            _ => name,
+        let lower = name.to_ascii_lowercase();
+        if lower == "black" || lower == "black ink" {
+            self.catalog.tr("Black")
+        } else if lower == "cyan" || lower == "cyan ink" {
+            self.catalog.tr("Cyan")
+        } else if lower == "magenta" || lower == "magenta ink" {
+            self.catalog.tr("Magenta")
+        } else if lower == "yellow" || lower == "yellow ink" {
+            self.catalog.tr("Yellow")
+        } else if lower.contains("tri-color") || lower.contains("tricolor") || lower == "color ink" {
+            self.catalog.tr("Color")
+        } else {
+            name
         }
     }
 }
@@ -1067,6 +1089,12 @@ impl Render for AirPrintView {
                                 s if s.contains("cyan") => 0x00A4E4,
                                 s if s.contains("magenta") => 0xD81B60,
                                 s if s.contains("yellow") => 0xE6B800,
+                                s if s.contains("tri-color")
+                                    || s.contains("tricolor")
+                                    || s.contains("color") =>
+                                {
+                                    0x0EA5E9
+                                }
                                 _ => {
                                     if self.theme.is_dark() {
                                         0x9AA3B2

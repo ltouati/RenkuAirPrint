@@ -5,6 +5,7 @@
 
 use renku_airprintd::daemon::spawn_airprintd;
 use renku_airprintd::ipc::{default_socket_path, default_state_dir};
+use renku_airprintd::log::{default_log_path, log_error, log_info};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -36,15 +37,28 @@ fn main() {
         }
     }
 
+    log_info(
+        "airprintd",
+        &format!(
+            "starting renku-airprintd (socket={}, state_dir={}, log={})",
+            socket_path.display(),
+            state_dir.display(),
+            default_log_path().display()
+        ),
+    );
+
     let handle = match spawn_airprintd(socket_path.clone(), state_dir) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("renku-airprintd: {e}");
+            log_error("airprintd", &format!("startup failed: {e}"));
             std::process::exit(1);
         }
     };
 
-    eprintln!("renku-airprintd listening on {}", socket_path.display());
+    log_info(
+        "airprintd",
+        &format!("listening on {}", socket_path.display()),
+    );
     loop {
         std::thread::sleep(Duration::from_secs(60));
         if handle.stop_flag.load(Ordering::SeqCst) {

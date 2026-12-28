@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use renku_airprintd::ipc::SavedPrinter;
+use renku_airprintd::log::{log_error, log_info};
 use renku_ipp::model::{ColorMode, DuplexMode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -256,6 +257,13 @@ pub fn register_haiku_printer_folder(
         )?;
         // Writing state = "free" last signals print_server's FolderWatcher to register the printer.
         run_addattr(addattr, "string", "state", "free", dir_str)?;
+        log_info(
+            "spool",
+            &format!(
+                "registered Haiku printer folder '{}' (dpi={dpi}, color={color}, duplex={duplex_str})",
+                dir.display()
+            ),
+        );
     }
 
     Ok(dir)
@@ -267,10 +275,15 @@ pub fn unregister_haiku_printer_folder(printers_root: &Path, printer_name: &str)
     let dir = printers_root.join(&folder_name);
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            log_error("spool", &format!("refusing to remove symlinked printer folder {}", dir.display()));
             Err("refusing to remove symlinked printer folder".into())
         }
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dir)
-            .map_err(|e| format!("failed removing printer spool directory: {e}")),
+        Ok(meta) if meta.is_dir() => {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed removing printer spool directory: {e}"))?;
+            log_info("spool", &format!("removed Haiku printer folder '{}'", dir.display()));
+            Ok(())
+        }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("failed inspecting printer spool directory: {e}")),

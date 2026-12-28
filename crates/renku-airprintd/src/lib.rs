@@ -7,4 +7,5 @@ pub mod client;
 pub mod daemon;
 pub mod discovery;
 pub mod ipc;
+pub mod log;
 pub mod store;

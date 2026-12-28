@@ -1,5 +1,9 @@
-service renku_airprintd {
+# SPDX-License-Identifier: MIT
+# RenkuOS user-session launch_daemon job for AirPrint background daemon (renku-airprintd).
+
+job x-vnd.RenkuOS-AirPrintd {
 	launch /boot/system/bin/renku-airprintd
-	requires net_server
-	on_demand false
+	on initial_volumes_mounted
+	no_safemode
+	legacy
 }

@@ -21,13 +21,18 @@
 #include <View.h>
 
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
+#include <fcntl.h>
 #include <limits>
 #include <pwd.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -64,11 +69,70 @@ DefaultDaemonSocketPath()
 	return "/boot/home/config/var/run/renku/renku-airprintd.sock";
 }
 
-static int
-ConnectAirPrintDaemon()
+static std::string
+DefaultLogPath()
 {
-	std::string sockPath = DefaultDaemonSocketPath();
+	const char* envLog = std::getenv("RENKU_AIRPRINT_LOG");
+	if (envLog != nullptr && envLog[0] != '\0')
+		return envLog;
+	const char* home = std::getenv("HOME");
+	if (home != nullptr && home[0] != '\0')
+		return std::string(home) + "/config/var/log/renku-airprint.log";
+	return "/boot/home/config/var/log/renku-airprint.log";
+}
 
+static void
+LogAddon(const char* level, const char* fmt, ...)
+{
+	char msg[512];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+
+	time_t now = std::time(nullptr);
+	struct tm tmBuf;
+	gmtime_r(&now, &tmBuf);
+	char ts[32];
+	std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S.000Z", &tmBuf);
+
+	std::string logPath = DefaultLogPath();
+	int fd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+	if (fd >= 0) {
+		char line[640];
+		int n = std::snprintf(line, sizeof(line), "[%s] [%s] [addon] %s\n", ts, level, msg);
+		if (n > 0)
+			(void)write(fd, line, static_cast<size_t>(n));
+		close(fd);
+	}
+}
+
+static void
+TrySpawnDaemon(const char* binPath)
+{
+	if (access(binPath, X_OK) != 0)
+		return;
+	LogAddon("INFO", "auto-starting %s", binPath);
+	pid_t pid = fork();
+	if (pid == 0) {
+		setsid();
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > 2)
+				close(devnull);
+		}
+		char* const argv[] = {const_cast<char*>(binPath), nullptr};
+		execv(binPath, argv);
+		_exit(127);
+	}
+}
+
+static int
+ConnectSocketOnce(const std::string& sockPath)
+{
 #ifdef SOCK_CLOEXEC
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 #else
@@ -97,6 +161,26 @@ ConnectAirPrintDaemon()
 		return -1;
 	}
 	return fd;
+}
+
+static int
+ConnectAirPrintDaemon()
+{
+	std::string sockPath = DefaultDaemonSocketPath();
+	int fd = ConnectSocketOnce(sockPath);
+	if (fd >= 0)
+		return fd;
+
+	TrySpawnDaemon("/boot/system/bin/renku-mdnsd");
+	TrySpawnDaemon("/boot/system/bin/renku-airprintd");
+	for (int attempt = 0; attempt < 40; ++attempt) {
+		usleep(50 * 1000);
+		fd = ConnectSocketOnce(sockPath);
+		if (fd >= 0)
+			return fd;
+	}
+	LogAddon("ERROR", "could not connect to renku-airprintd at %s", sockPath.c_str());
+	return -1;
 }
 
 static bool
@@ -309,6 +393,7 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 	uint32_t defaultDpi = 300;
 	std::string mediaName;
 	if (!ReadTargetFromPrinterNode(spoolDir, target, color, duplex, defaultDpi, mediaName)) {
+		LogAddon("ERROR", "printer node missing be:airprint_ip attribute");
 		BAlert* alert = new BAlert("AirPrint",
 			"This AirPrint printer is missing its network address. Re-add it in RenkuAirPrint.",
 			"OK");
@@ -318,8 +403,12 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 
 	BMessage jobSettings;
 	std::vector<SpoolPageInfo> pages;
-	if (!IndexSpoolFile(spoolFile, jobSettings, pages))
+	if (!IndexSpoolFile(spoolFile, jobSettings, pages)) {
+		LogAddon("ERROR", "failed to index Haiku print spool file");
 		return result;
+	}
+	LogAddon("INFO", "take_job start: target=%s:%u tls=%d pages=%zu",
+		target.ip.c_str(), static_cast<unsigned>(target.port), target.useTls ? 1 : 0, pages.size());
 
 	int32 xdpi = static_cast<int32>(defaultDpi);
 	if (jobSettings.FindInt32("xres", &xdpi) != B_OK) {
@@ -480,7 +569,10 @@ TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 
 	if (ok && ReadIpcFrame(fd, reply)
 		&& reply.find("\"status\":\"job_submitted\"") != std::string::npos) {
+		LogAddon("INFO", "take_job submitted successfully (%u page(s))", pageCount);
 		result->what = 'okok';
+	} else {
+		LogAddon("ERROR", "take_job failed: ok=%d reply=%s", ok ? 1 : 0, reply.c_str());
 	}
 
 	close(fd);

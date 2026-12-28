@@ -7,10 +7,13 @@ use crate::ipc::{
     AirPrintRequest, AirPrintResponse, DiscoveredPrinter, JobRecord, PrinterTarget,
     RasterPageHeader, SavedPrinter, SubmitTicket, default_socket_path, read_frame, write_frame,
 };
+use crate::log::{log_info, log_warn};
 use renku_ipp::model::PrinterCapabilities;
-use std::io::Write;
+use renku_mdns::client::MdnsClient;
+use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -29,9 +32,93 @@ impl AirPrintClient {
         Self { socket_path }
     }
 
+    /// Ensures `renku-mdnsd` and `renku-airprintd` are running when using the
+    /// default socket path (e.g. immediately after `.hpkg` installation before a reboot).
+    pub fn ensure_daemon_running(&self) {
+        if self.socket_path != default_socket_path() {
+            return;
+        }
+        if UnixStream::connect(&self.socket_path).is_ok() {
+            return;
+        }
+
+        // Start shared mDNS daemon first if installed and not yet listening.
+        let mdns = MdnsClient::default();
+        if mdns.ping().is_err() {
+            let mdns_bin = Path::new("/boot/system/bin/renku-mdnsd");
+            if mdns_bin.exists() {
+                log_info("client", "auto-starting /boot/system/bin/renku-mdnsd");
+                match Command::new(mdns_bin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => {
+                        for _ in 0..10 {
+                            std::thread::sleep(Duration::from_millis(50));
+                            if mdns.ping().is_ok() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => log_warn("client", &format!("failed spawning renku-mdnsd: {e}")),
+                }
+            }
+        }
+
+        let airprintd_bin = Path::new("/boot/system/bin/renku-airprintd");
+        if airprintd_bin.exists() {
+            log_info("client", "auto-starting /boot/system/bin/renku-airprintd");
+            match Command::new(airprintd_bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => {
+                    for _ in 0..40 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if UnixStream::connect(&self.socket_path).is_ok() {
+                            log_info("client", "renku-airprintd socket is ready");
+                            return;
+                        }
+                    }
+                    log_warn("client", "timed out waiting for renku-airprintd socket");
+                }
+                Err(e) => log_warn("client", &format!("failed spawning renku-airprintd: {e}")),
+            }
+        }
+    }
+
     fn connect(&self) -> Result<UnixStream, String> {
-        let stream = UnixStream::connect(&self.socket_path)
-            .map_err(|e| format!("failed to connect to renku-airprintd: {e}"))?;
+        let stream = match UnixStream::connect(&self.socket_path) {
+            Ok(s) => s,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) && self.socket_path == default_socket_path() =>
+            {
+                self.ensure_daemon_running();
+                UnixStream::connect(&self.socket_path).map_err(|e2| {
+                    let msg = format!(
+                        "failed to connect to renku-airprintd at {}: {e2}",
+                        self.socket_path.display()
+                    );
+                    log_warn("client", &msg);
+                    msg
+                })?
+            }
+            Err(e) => {
+                let msg = format!(
+                    "failed to connect to renku-airprintd at {}: {e}",
+                    self.socket_path.display()
+                );
+                log_warn("client", &msg);
+                return Err(msg);
+            }
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         Ok(stream)
