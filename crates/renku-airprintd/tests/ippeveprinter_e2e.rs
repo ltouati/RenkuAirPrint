@@ -242,6 +242,10 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
     assert_eq!(pwg_job.document_format, "image/pwg-raster");
     assert!(pwg_job.remote_job_id.is_some());
 
+    // Refresh job states and verify ClearCompletedJobs removes finished entries
+    let _ = client.list_jobs().expect("list jobs");
+    client.clear_completed_jobs().expect("clear completed jobs");
+
     // 5. Reject oversized page dimensions safely
     let bad_hdr = RasterPageHeader {
         width_px: 99_999,

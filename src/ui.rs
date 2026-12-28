@@ -22,7 +22,7 @@ use renku_ipp::model::{ColorMode, DuplexMode, MarkerInfo, PrinterCapabilities, R
 use renku_kit::HaikuTheme;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AirPrintTab {
@@ -101,6 +101,9 @@ pub struct AirPrintView {
     saved: Vec<SavedPrinter>,
     jobs: Vec<JobRecord>,
     scanning: bool,
+    polling_jobs: bool,
+    demo_mode: bool,
+    last_job_poll: Instant,
     status_message: String,
     status_is_error: bool,
     pending_tls: Option<PendingTlsApproval>,
@@ -136,6 +139,9 @@ impl AirPrintView {
             saved: Vec::new(),
             jobs: Vec::new(),
             scanning: false,
+            polling_jobs: false,
+            demo_mode: launch.demo_mode,
+            last_job_poll: Instant::now(),
             status_message: ready_text,
             status_is_error: false,
             pending_tls: None,
@@ -160,7 +166,16 @@ impl AirPrintView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        if view.drain_bg_events() {
+                        let mut dirty = view.drain_bg_events();
+                        if !view.demo_mode
+                            && !view.polling_jobs
+                            && view.active_job_count() > 0
+                            && view.last_job_poll.elapsed() >= Duration::from_secs(3)
+                        {
+                            view.refresh_jobs();
+                            dirty = true;
+                        }
+                        if dirty {
                             cx.notify();
                         }
                     })
@@ -357,6 +372,7 @@ impl AirPrintView {
                     self.saved = list;
                 }
                 BgEvent::JobsLoaded(list) => {
+                    self.polling_jobs = false;
                     self.jobs = list;
                 }
                 BgEvent::ProbeFinished { printer, result } => match *result {
@@ -633,14 +649,39 @@ impl AirPrintView {
         cx.notify();
     }
 
+    fn active_job_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| matches!(j.state.as_str(), "pending" | "processing" | "submitted"))
+            .count()
+    }
+
     fn refresh_jobs(&mut self) {
+        if self.polling_jobs {
+            return;
+        }
+        self.polling_jobs = true;
+        self.last_job_poll = Instant::now();
         let tx = self.tx.clone();
         let client = self.client.clone();
         std::thread::spawn(move || {
+            let jobs = client.list_jobs().unwrap_or_default();
+            let _ = tx.send(BgEvent::JobsLoaded(jobs));
+        });
+    }
+
+    fn clear_completed_jobs(&mut self, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let _ = client.clear_completed_jobs();
             if let Ok(jobs) = client.list_jobs() {
                 let _ = tx.send(BgEvent::JobsLoaded(jobs));
             }
         });
+        self.jobs
+            .retain(|j| matches!(j.state.as_str(), "pending" | "processing" | "submitted"));
+        cx.notify();
     }
 
     fn cancel_print_job(&mut self, local_id: u64, cx: &mut Context<Self>) {
@@ -812,11 +853,14 @@ impl Render for AirPrintView {
                                         cx.notify();
                                     }),
                                 )
-                                .child(format!(
-                                    "{} ({})",
-                                    self.catalog.tr("Queue"),
-                                    self.jobs.len()
-                                )),
+                                .child({
+                                    let active = self.active_job_count();
+                                    if active > 0 {
+                                        format!("{} ({active})", self.catalog.tr("Queue"))
+                                    } else {
+                                        self.catalog.tr("Queue").to_string()
+                                    }
+                                }),
                         ),
                 )
                 .child(
@@ -1285,11 +1329,41 @@ impl Render for AirPrintView {
             }
         } else {
             // Queue Tab
+            let has_finished = self.jobs.iter().any(|j| {
+                !matches!(j.state.as_str(), "pending" | "processing" | "submitted")
+            });
             content = content.child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child(self.catalog.tr("PRINT QUEUE").to_string()),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(self.catalog.tr("PRINT QUEUE").to_string()),
+                    )
+                    .children(has_finished.then(|| {
+                        div()
+                            .id("btn-clear-completed")
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.control))
+                            .hover(|s| s.bg(rgb(p.control_hover)))
+                            .text_color(rgb(p.text))
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.clear_completed_jobs(cx);
+                                }),
+                            )
+                            .child(self.catalog.tr("Clear Completed").to_string())
+                    })),
             );
 
             if self.jobs.is_empty() {

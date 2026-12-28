@@ -144,6 +144,7 @@ pub enum AirPrintRequest {
         page_count: u32,
     },
     ListJobs,
+    ClearCompletedJobs,
     CancelJob {
         local_id: u64,
         user_name: String,

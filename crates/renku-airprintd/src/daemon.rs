@@ -544,20 +544,41 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                 .unwrap_or_default();
             let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
             for (local_id, remote_id, target) in active {
-                if let Ok((ipp, _)) = state.resolve_endpoint(&target, false)
-                    && let Ok(st) = ipp.get_job_attributes(remote_id, &user)
-                    && let Ok(mut g) = state.jobs.lock()
-                    && let Some(entry) = g.iter_mut().find(|e| e.record.local_id == local_id)
-                {
-                    entry.record.state = match st.state {
-                        3 | 4 => "pending".into(),
-                        5 | 6 => "processing".into(),
-                        7 => "canceled".into(),
-                        8 => "aborted".into(),
-                        9 => "completed".into(),
-                        _ => entry.record.state.clone(),
-                    };
-                    entry.record.detail = st.state_reasons.join(", ");
+                if let Ok((ipp, _)) = state.resolve_endpoint(&target, false) {
+                    match ipp.get_job_attributes(remote_id, &user) {
+                        Ok(st) => {
+                            let next_state = match st.state {
+                                3 | 4 => "pending",
+                                5 | 6 => "processing",
+                                7 => "canceled",
+                                8 => "aborted",
+                                9 => "completed",
+                                _ => "submitted",
+                            };
+                            if let Ok(mut g) = state.jobs.lock()
+                                && let Some(entry) =
+                                    g.iter_mut().find(|e| e.record.local_id == local_id)
+                            {
+                                if entry.record.state != next_state {
+                                    log_info(
+                                        "airprintd",
+                                        &format!(
+                                            "job #{local_id} (remote_id={remote_id}) state {} -> {next_state}",
+                                            entry.record.state
+                                        ),
+                                    );
+                                }
+                                entry.record.state = next_state.into();
+                                entry.record.detail = st.state_reasons.join(", ");
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(
+                                "airprintd",
+                                &format!("get_job_attributes failed for remote_id={remote_id}: {e}"),
+                            );
+                        }
+                    }
                 }
             }
             let jobs = state
@@ -566,6 +587,17 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                 .map(|g| g.iter().map(|e| e.record.clone()).collect())
                 .unwrap_or_default();
             let _ = write_frame(&mut stream, &AirPrintResponse::Jobs { jobs });
+        }
+        AirPrintRequest::ClearCompletedJobs => {
+            if let Ok(mut g) = state.jobs.lock() {
+                g.retain(|e| {
+                    matches!(
+                        e.record.state.as_str(),
+                        "pending" | "processing" | "submitted"
+                    )
+                });
+            }
+            let _ = write_frame(&mut stream, &AirPrintResponse::Ok);
         }
         AirPrintRequest::CancelJob {
             local_id,

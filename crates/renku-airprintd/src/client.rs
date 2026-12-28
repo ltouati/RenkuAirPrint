@@ -267,6 +267,14 @@ impl AirPrintClient {
         }
     }
 
+    pub fn clear_completed_jobs(&self) -> Result<(), String> {
+        match self.call(&AirPrintRequest::ClearCompletedJobs)? {
+            AirPrintResponse::Ok => Ok(()),
+            AirPrintResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected clear_completed_jobs response: {other:?}")),
+        }
+    }
+
     pub fn cancel_job(&self, local_id: u64, user_name: &str) -> Result<(), String> {
         match self.call(&AirPrintRequest::CancelJob {
             local_id,
