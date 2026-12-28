@@ -1,0 +1,28 @@
+name			renku_airprint
+version			@VERSION@-1
+architecture	x86_64
+summary			"Driverless AirPrint and IPP Everywhere printing for RenkuOS"
+description		"RenkuAirPrint provides driverless AirPrint and IPP Everywhere printing for RenkuOS. Includes pure-Rust IPP 2.0 over HTTP/1.1 and rustls TOFU TLS, Apple Raster (URF) / PWG Raster / PDF encoders, the renku-airprintd background daemon, a thin C++ PrintAddOnServer driver shim, and a native GPUI setup and queue manager."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_airprint = @VERSION@
+	app:renkuairprint = @VERSION@
+	cmd:renku_airprint = @VERSION@
+	cmd:renku_airprintd = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuAirPrint"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuAirPrint"
+}

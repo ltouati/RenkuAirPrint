@@ -1,0 +1,24 @@
+1	English	application/x-vnd.RenkuOS-AirPrint	0
+Printers	AirPrint	\t	Printers
+Queue	AirPrint	\t	Queue
+Refresh	AirPrint	\t	Refresh
+Scanning...	AirPrint	\t	Scanning...
+Ready	AirPrint	\t	Ready
+MY PRINTERS	AirPrint	\t	MY PRINTERS
+NEARBY AIRPRINT PRINTERS	AirPrint	\t	NEARBY AIRPRINT PRINTERS
+PRINT QUEUE	AirPrint	\t	PRINT QUEUE
+Add	AirPrint	\t	Add
+Added	AirPrint	\t	Added
+Test Page	AirPrint	\t	Test Page
+Remove	AirPrint	\t	Remove
+Trust & Add	AirPrint	\t	Trust & Add
+Cancel	AirPrint	\t	Cancel
+Printer removed	AirPrint	\t	Printer removed
+Scanning local network...	AirPrint	\t	Scanning local network...
+No nearby printers found	AirPrint	\t	No nearby printers found
+nearby printer(s)	AirPrint	\t	nearby printer(s)
+Approve printer certificate to finish setup	AirPrint	\t	Approve printer certificate to finish setup
+No AirPrint printers added yet. Pick one below.	AirPrint	\t	No AirPrint printers added yet. Pick one below.
+Looking for AirPrint printers on your network...	AirPrint	\t	Looking for AirPrint printers on your network...
+No new printers found on the local network.	AirPrint	\t	No new printers found on the local network.
+No active or recent print jobs.	AirPrint	\t	No active or recent print jobs.

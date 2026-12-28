@@ -1,0 +1,11 @@
+[package]
+name = "renku-pdl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust streaming Apple Raster (URF), PWG Raster, and fallback PDF encoders for RenkuOS AirPrint"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
+renku-ipp = { path = "../renku-ipp" }

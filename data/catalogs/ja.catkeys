@@ -1,0 +1,24 @@
+1	Japanese	application/x-vnd.RenkuOS-AirPrint	0
+Printers	AirPrint	\t	プリンタ
+Queue	AirPrint	\t	キュー
+Refresh	AirPrint	\t	更新
+Scanning...	AirPrint	\t	検索中...
+Ready	AirPrint	\t	準備完了
+MY PRINTERS	AirPrint	\t	マイプリンタ
+NEARBY AIRPRINT PRINTERS	AirPrint	\t	近くの AIRPRINT プリンタ
+PRINT QUEUE	AirPrint	\t	印刷キュー
+Add	AirPrint	\t	追加
+Added	AirPrint	\t	追加済み
+Test Page	AirPrint	\t	テスト印刷
+Remove	AirPrint	\t	削除
+Trust & Add	AirPrint	\t	信頼して追加
+Cancel	AirPrint	\t	キャンセル
+Printer removed	AirPrint	\t	プリンタを削除しました
+Scanning local network...	AirPrint	\t	ローカルネットワークを検索中...
+No nearby printers found	AirPrint	\t	プリンタが見つかりません
+nearby printer(s)	AirPrint	\t	台のプリンタが見つかりました
+Approve printer certificate to finish setup	AirPrint	\t	設定を完了するにはプリンタ証明書を承認してください
+No AirPrint printers added yet. Pick one below.	AirPrint	\t	AirPrint プリンタはまだ追加されていません。下から選択してください。
+Looking for AirPrint printers on your network...	AirPrint	\t	ネットワーク上の AirPrint プリンタを検索中...
+No new printers found on the local network.	AirPrint	\t	ローカルネットワークに新しいプリンタは見つかりませんでした。
+No active or recent print jobs.	AirPrint	\t	アクティブまたは最近の印刷ジョブはありません。

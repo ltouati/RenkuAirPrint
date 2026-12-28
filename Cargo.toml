@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/renku-ipp",
+    "crates/renku-pdl",
+    "crates/renku-airprintd",
+]
+
+[package]
+name = "renku-airprint"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust AirPrint & IPP Everywhere setup, queue UI, daemon, and print bridge for RenkuOS"
+
+[[bin]]
+name = "renku-airprint"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-airprintd = { path = "crates/renku-airprintd" }
+renku-ipp = { path = "crates/renku-ipp" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }

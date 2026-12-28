@@ -1,0 +1,5 @@
+service renku_airprintd {
+	launch /boot/system/bin/renku-airprintd
+	requires net_server
+	on_demand false
+}

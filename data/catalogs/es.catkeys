@@ -1,0 +1,24 @@
+1	Spanish	application/x-vnd.RenkuOS-AirPrint	0
+Printers	AirPrint	\t	Impresoras
+Queue	AirPrint	\t	Cola
+Refresh	AirPrint	\t	Actualizar
+Scanning...	AirPrint	\t	Buscando...
+Ready	AirPrint	\t	Listo
+MY PRINTERS	AirPrint	\t	MIS IMPRESORAS
+NEARBY AIRPRINT PRINTERS	AirPrint	\t	IMPRESORAS AIRPRINT CERCANAS
+PRINT QUEUE	AirPrint	\t	COLA DE IMPRESIÓN
+Add	AirPrint	\t	Añadir
+Added	AirPrint	\t	Añadida
+Test Page	AirPrint	\t	Página de prueba
+Remove	AirPrint	\t	Eliminar
+Trust & Add	AirPrint	\t	Confiar y añadir
+Cancel	AirPrint	\t	Cancelar
+Printer removed	AirPrint	\t	Impresora eliminada
+Scanning local network...	AirPrint	\t	Buscando en la red local...
+No nearby printers found	AirPrint	\t	No se encontraron impresoras
+nearby printer(s)	AirPrint	\t	impresora(s) encontrada(s)
+Approve printer certificate to finish setup	AirPrint	\t	Aprueba el certificado de la impresora para finalizar
+No AirPrint printers added yet. Pick one below.	AirPrint	\t	Aún no hay impresoras AirPrint añadidas. Elige una abajo.
+Looking for AirPrint printers on your network...	AirPrint	\t	Buscando impresoras AirPrint en tu red...
+No new printers found on the local network.	AirPrint	\t	No se encontraron nuevas impresoras en la red local.
+No active or recent print jobs.	AirPrint	\t	No hay trabajos de impresión activos o recientes.
