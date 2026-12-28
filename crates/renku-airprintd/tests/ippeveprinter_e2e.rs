@@ -88,13 +88,22 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
     let _ = std::fs::remove_dir_all(&tmp_root);
     let spool_dir = tmp_root.join("spool");
     let state_dir = tmp_root.join("state");
+    let cert_dir = tmp_root.join("certs");
+    let err_log = tmp_root.join("ippeveprinter.log");
     let sock_path = tmp_root.join("airprintd.sock");
     std::fs::create_dir_all(&spool_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cert_dir).unwrap();
 
     let port = free_local_port();
+    let log_file = std::fs::File::create(&err_log).unwrap();
     let child = Command::new(bin)
         .args([
+            "-v",
+            "-n",
+            "localhost",
+            "-K",
+            cert_dir.to_str().unwrap(),
             "-p",
             &port.to_string(),
             "-d",
@@ -110,19 +119,10 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
             "RenkuTestPrinter",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(log_file))
         .spawn()
         .expect("spawn ippeveprinter");
     let _guard = ChildGuard(child);
-
-    // Wait for ippeveprinter TCP port to accept connections
-    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    for _ in 0..40 {
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 
     let daemon = spawn_airprintd(sock_path.clone(), state_dir.clone()).expect("spawn airprintd");
     let client = AirPrintClient::new(sock_path.clone());
@@ -138,8 +138,25 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
         uuid: None,
     };
 
-    // 1. Probe real ippeveprinter capabilities
-    let (caps, _fp, _pinned) = client.probe(target.clone(), true).expect("probe ippeveprinter");
+    // 1. Wait for ippeveprinter to accept IPP and probe real capabilities
+    let mut last_err = String::new();
+    let mut probed = None;
+    for _ in 0..30 {
+        match client.probe(target.clone(), true) {
+            Ok(v) => {
+                probed = Some(v);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let (caps, _fp, _pinned) = probed.unwrap_or_else(|| {
+        let log = std::fs::read_to_string(&err_log).unwrap_or_default();
+        panic!("probe ippeveprinter failed: {last_err}\nippeveprinter log:\n{log}");
+    });
     assert!(
         caps.document_formats.iter().any(|f| f == "image/urf" || f == "image/pwg-raster"),
         "expected raster formats from ippeveprinter, got {:?}",
