@@ -30,10 +30,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install CUPS ippeveprinter & poppler-utils for E2E verification
+      - name: Install CUPS ippeveprinter, avahi-daemon & poppler-utils for E2E verification
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cups-ipp-utils poppler-utils
+          sudo apt-get install -y --no-install-recommends cups-ipp-utils avahi-daemon poppler-utils
+          sudo systemctl start avahi-daemon || sudo service avahi-daemon start
 
       - name: Install pinned nightly toolchain & clippy
         run: |
