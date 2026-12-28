@@ -5,10 +5,11 @@
 
 mod ui;
 
-use crate::ui::AirPrintView;
+use crate::ui::{AirPrintLaunchOpts, AirPrintTab, AirPrintView};
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
 use renku_airprint::i18n::{APP_SIGNATURE, Catalog};
+use renku_airprint::spool::sanitize_attr_value;
 use renku_ipp::client::IppClient;
 use renku_ipp::http::IppEndpoint;
 use renku_ipp::tls::TofuPolicy;
@@ -23,6 +24,9 @@ fn print_help() {
     println!("Usage: renku-airprint [options]");
     println!("  --probe-ipp <ip[:port]>    Probe IPP/AirPrint capabilities on a LAN printer");
     println!("  --demo                     Populate sample AirPrint printers & queue");
+    println!("  --demo-tofu                Show certificate verification prompt in demo mode");
+    println!("  --empty                    Show empty-state view without live scanning");
+    println!("  --tab <printers|queue>     Start on the Printers or Queue tab");
     println!("  --dark / --light           Force Dark or Light theme");
     println!("  --locale <locale>          Override locale");
     println!("  -h, --help                 Show this help message");
@@ -40,7 +44,7 @@ fn parse_ip_port(spec: &str, default_port: u16) -> Result<(Ipv4Addr, u16), Strin
 }
 
 fn main() -> ExitCode {
-    let mut demo_mode = false;
+    let mut launch = AirPrintLaunchOpts::default();
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut probe_ipp: Option<String> = None;
@@ -52,7 +56,20 @@ fn main() -> ExitCode {
                 print_help();
                 return ExitCode::SUCCESS;
             }
-            "--demo" => demo_mode = true,
+            "--demo" => launch.demo_mode = true,
+            "--demo-tofu" => {
+                launch.demo_mode = true;
+                launch.demo_tofu = true;
+            }
+            "--empty" => launch.empty_mode = true,
+            "--tab" => match args.next().as_deref() {
+                Some("queue") => launch.initial_tab = AirPrintTab::Queue,
+                Some("printers") => launch.initial_tab = AirPrintTab::Printers,
+                _ => {
+                    eprintln!("Error: --tab requires 'printers' or 'queue'");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
             "--locale" => match args.next() {
@@ -91,21 +108,31 @@ fn main() -> ExitCode {
             use_tls: false,
             tls_policy: TofuPolicy::RecordFirstUse,
             timeout: Duration::from_secs(5),
+            allow_loopback: ip.is_loopback(),
         };
         let client = IppClient::new(endpoint, format!("ipp://{ip}:{port}/ipp/print"));
         return match client.get_printer_attributes() {
             Ok((caps, _)) => {
-                println!("[OK] Printer: {} ({})", caps.name, caps.make_and_model);
-                println!("     Formats: {}", caps.document_formats.join(", "));
+                println!(
+                    "[OK] Printer: {} ({})",
+                    sanitize_attr_value(&caps.name),
+                    sanitize_attr_value(&caps.make_and_model)
+                );
+                let formats: Vec<String> = caps
+                    .document_formats
+                    .iter()
+                    .map(|f| sanitize_attr_value(f))
+                    .collect();
+                println!("     Formats: {}", formats.join(", "));
                 println!(
                     "     Media:   {} size(s), default={:?}",
                     caps.media_sizes.len(),
-                    caps.default_media
+                    caps.default_media.as_deref().map(sanitize_attr_value)
                 );
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("[ERROR] Probe failed: {e}");
+                eprintln!("[ERROR] Probe failed: {}", sanitize_attr_value(&e));
                 ExitCode::FAILURE
             }
         };
@@ -134,9 +161,10 @@ fn main() -> ExitCode {
             theme.bold_font_size = sys_bold;
         }
         let ui_scale = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
+        let display_id = cx.primary_display().map(|d| d.id());
         let bounds = Bounds::centered(
-            None,
-            size(px((520.0 * ui_scale).round()), px((460.0 * ui_scale).round())),
+            display_id,
+            size(px((560.0 * ui_scale).round()), px((475.0 * ui_scale).round())),
             cx,
         );
         let options = WindowOptions {
@@ -151,7 +179,7 @@ fn main() -> ExitCode {
         };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| AirPrintView::new(theme, catalog, demo_mode, window, cx))
+            cx.new(|cx| AirPrintView::new(theme, catalog, launch, window, cx))
         })
         .detach();
     });

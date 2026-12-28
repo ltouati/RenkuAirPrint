@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::PageSpec;
+use crate::{
+    MAX_DECODE_HEIGHT_PX, MAX_DECODE_PAGES, MAX_DECODE_WIDTH_PX, PageSpec,
+};
 use crate::packbits::{decode_compressed_raster_lines, write_compressed_raster_lines};
 use renku_ipp::model::{ColorMode, DuplexMode};
 use std::io::Write;
@@ -91,8 +93,11 @@ pub fn decode_urf_pages(data: &[u8]) -> Result<Vec<(PageSpec, Vec<u8>)>, String>
         return Err("invalid URF magic header".into());
     }
     let page_count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if page_count == 0 || page_count > MAX_DECODE_PAGES {
+        return Err(format!("invalid URF page_count: {page_count}"));
+    }
     let mut pos = 12usize;
-    let mut pages = Vec::with_capacity(page_count);
+    let mut pages = Vec::with_capacity(page_count.min(64));
 
     for _ in 0..page_count {
         if pos + URF_PAGE_HEADER_BYTES > data.len() {
@@ -114,6 +119,13 @@ pub fn decode_urf_pages(data: &[u8]) -> Result<Vec<(PageSpec, Vec<u8>)>, String>
         let width_px = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
         let height_px = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
         let dpi = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        if width_px == 0
+            || height_px == 0
+            || width_px > MAX_DECODE_WIDTH_PX
+            || height_px > MAX_DECODE_HEIGHT_PX
+        {
+            return Err(format!("invalid URF page dimensions: {width_px}x{height_px}"));
+        }
         let spec = PageSpec {
             width_px,
             height_px,

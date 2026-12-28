@@ -135,12 +135,18 @@ fn parse_resolutions(msg: &IppMessage, attr_name: &str) -> Vec<Resolution> {
         for val in &attr.values {
             if let IppValue::Resolution { x, y, units } = val {
                 let (x_dpi, y_dpi) = if *units == 4 {
-                    // dots per cm -> dpi
-                    ((*x * 254) / 100, (*y * 254) / 100)
+                    // dots per cm -> dpi (i64 to prevent overflow on malicious responses)
+                    let xd = (i64::from(*x) * 254) / 100;
+                    let yd = (i64::from(*y) * 254) / 100;
+                    if let (Ok(xi), Ok(yi)) = (i32::try_from(xd), i32::try_from(yd)) {
+                        (xi, yi)
+                    } else {
+                        continue;
+                    }
                 } else {
                     (*x, *y)
                 };
-                if x_dpi > 0 && y_dpi > 0 {
+                if (72..=9600).contains(&x_dpi) && (72..=9600).contains(&y_dpi) {
                     let r = Resolution { x_dpi, y_dpi };
                     if !out.contains(&r) {
                         out.push(r);

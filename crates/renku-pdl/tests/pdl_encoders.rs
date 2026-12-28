@@ -6,8 +6,9 @@
 use renku_ipp::model::{ColorMode, DuplexMode, PrinterCapabilities, Resolution};
 use renku_pdl::PageSpec;
 use renku_pdl::negotiate::{SelectedFormat, negotiate_profile};
-use renku_pdl::pdf::encode_pdf_document;
-use renku_pdl::pwg::{PWG_SYNC, PwgRasterEncoder, decode_pwg_pages};
+use renku_pdl::packbits::encode_scanline;
+use renku_pdl::pdf::{encode_jpeg_page, encode_pdf_document};
+use renku_pdl::pwg::{PWG_PAGE_HEADER_BYTES, PWG_SYNC, PwgRasterEncoder, decode_pwg_pages};
 use renku_pdl::urf::{URF_MAGIC, UrfEncoder, decode_urf_pages};
 
 fn synthetic_rgb_page(w: u32, h: u32) -> Vec<u8> {
@@ -121,6 +122,22 @@ fn pwg_raster_round_trips_rgb24_and_gray8_bit_exact_with_1796_byte_headers() {
 
     assert_eq!(&bytes[0..4], PWG_SYNC);
 
+    // Verify exact PWG 5102.4 Table 5 offsets (424..451 zeroed reserved floats,
+    // cupsInteger[0..15] starting at 452).
+    let hdr = &bytes[4..4 + PWG_PAGE_HEADER_BYTES];
+    assert!(
+        hdr[424..452].iter().all(|&b| b == 0),
+        "PWG bytes 424..451 must be zeroed reserved block"
+    );
+    assert_eq!(u32::from_be_bytes([hdr[452], hdr[453], hdr[454], hdr[455]]), 0); // TotalPageCount
+    assert_eq!(u32::from_be_bytes([hdr[456], hdr[457], hdr[458], hdr[459]]), 1); // CrossFeedTransform
+    assert_eq!(u32::from_be_bytes([hdr[460], hdr[461], hdr[462], hdr[463]]), 1); // FeedTransform
+    assert_eq!(
+        u32::from_be_bytes([hdr[480], hdr[481], hdr[482], hdr[483]]),
+        0x00FF_FFFF
+    ); // AlternatePrimary
+    assert_eq!(u32::from_be_bytes([hdr[484], hdr[485], hdr[486], hdr[487]]), 4); // PrintQuality
+
     let decoded = decode_pwg_pages(&bytes).expect("decode PWG");
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].0, spec1);
@@ -211,3 +228,53 @@ fn negotiates_best_format_dpi_and_color_from_printer_capabilities() {
     let p3 = negotiate_profile(&mono, 300, ColorMode::Color).unwrap();
     assert_eq!(p3.color_mode, ColorMode::Monochrome);
 }
+
+#[test]
+fn packbits_scanline_encoding_is_linear_and_decoders_reject_oom_headers() {
+    // 600 DPI A4 width = 4960 pixels with alternating RGB literals (worst-case for naive O(W^2))
+    let width = 4960usize;
+    let mut row = Vec::with_capacity(width * 3);
+    for x in 0..width {
+        row.push((x & 0xFF) as u8);
+        row.push(((x * 3) & 0xFF) as u8);
+        row.push(((x * 7) & 0xFF) as u8);
+    }
+    let start = std::time::Instant::now();
+    let mut out = Vec::new();
+    for _ in 0..20 {
+        out.clear();
+        encode_scanline(&row, 3, true, &mut out);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "O(W) scanline encoding took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Reject absurd URF page_count without allocating gigabytes
+    let mut bad_urf = Vec::new();
+    bad_urf.extend_from_slice(URF_MAGIC);
+    bad_urf.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+    assert!(decode_urf_pages(&bad_urf).is_err());
+
+    // Reject absurd PWG page dimensions without allocating gigabytes
+    let mut bad_pwg = Vec::from(&PWG_SYNC[..]);
+    let mut hdr = [0u8; PWG_PAGE_HEADER_BYTES];
+    hdr[372..376].copy_from_slice(&99_999u32.to_be_bytes());
+    hdr[376..380].copy_from_slice(&99_999u32.to_be_bytes());
+    hdr[388..392].copy_from_slice(&24u32.to_be_bytes());
+    bad_pwg.extend_from_slice(&hdr);
+    assert!(decode_pwg_pages(&bad_pwg).is_err());
+
+    // Reject truncated JPEG pixel buffer
+    let spec = PageSpec {
+        width_px: 100,
+        height_px: 100,
+        dpi: 300,
+        color_mode: ColorMode::Color,
+        duplex: DuplexMode::OneSided,
+    };
+    assert!(encode_jpeg_page(spec, &[0u8; 10], 90).is_err());
+}
+
+use std::time::Duration;

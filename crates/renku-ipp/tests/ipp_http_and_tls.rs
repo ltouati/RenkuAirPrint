@@ -3,11 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use renku_ipp::http::{IppEndpoint, post_ipp_buffered, post_ipp_chunked};
+use renku_ipp::http::{
+    IppEndpoint, is_allowed_printer_ip, post_ipp_buffered, post_ipp_chunked, validate_host_header,
+    validate_resource_path,
+};
 use renku_ipp::tls::{TofuPolicy, TrustStore, sha256_fingerprint_hex};
 use renku_ipp::wire::{IPP_VERSION_2_0, IppMessage, STATUS_OK};
 use std::io::{Cursor, Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::time::Duration;
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
@@ -108,6 +111,7 @@ fn streams_chunked_ipp_request_handles_100_continue_and_chunked_response() {
         use_tls: false,
         tls_policy: TofuPolicy::RecordFirstUse,
         timeout: Duration::from_secs(3),
+        allow_loopback: true,
     };
     let ipp_hdr = IppMessage::new(IPP_VERSION_2_0, 0x0002, 1).encode().unwrap();
     let doc = vec![0x5Au8; 200_000];
@@ -145,6 +149,7 @@ fn buffered_post_and_tofu_trust_store_persistence() {
         use_tls: false,
         tls_policy: TofuPolicy::RecordFirstUse,
         timeout: Duration::from_secs(3),
+        allow_loopback: true,
     };
     let ipp_hdr = IppMessage::new(IPP_VERSION_2_0, 0x000B, 2).encode().unwrap();
     let resp = post_ipp_buffered(&endpoint, &ipp_hdr, &[]).expect("buffered post");
@@ -164,4 +169,58 @@ fn buffered_post_and_tofu_trust_store_persistence() {
     let loaded = TrustStore::load(&path).expect("load trust store");
     assert_eq!(loaded.get("urn:uuid:1234"), Some(fp.as_str()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_ssrf_targets_bad_paths_and_excessive_1xx_responses() {
+    assert!(!is_allowed_printer_ip(
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        false
+    ));
+    assert!(!is_allowed_printer_ip(
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        false
+    ));
+    assert!(!is_allowed_printer_ip(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        false
+    ));
+    assert!(is_allowed_printer_ip(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        true
+    ));
+    assert!(is_allowed_printer_ip(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 86, 50)),
+        false
+    ));
+
+    assert!(validate_resource_path("/ipp/print HTTP/1.1").is_err());
+    assert!(validate_resource_path("/ipp/../admin").is_err());
+    assert!(validate_resource_path("/ipp/print\r\nX-Inject: 1").is_err());
+    assert!(validate_resource_path("/ipp/print").is_ok());
+    assert!(validate_host_header("printer.local:631").is_ok());
+    assert!(validate_host_header("printer.local\r\nEvil: 1").is_err());
+    assert!(validate_host_header("printer local").is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        for _ in 0..8 {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+    });
+    let endpoint = IppEndpoint {
+        addr,
+        host_header: "printer.local:631".into(),
+        resource_path: "/ipp/print".into(),
+        use_tls: false,
+        tls_policy: TofuPolicy::RecordFirstUse,
+        timeout: Duration::from_secs(2),
+        allow_loopback: true,
+    };
+    let ipp_hdr = IppMessage::new(IPP_VERSION_2_0, 0x000B, 3).encode().unwrap();
+    assert!(post_ipp_buffered(&endpoint, &ipp_hdr, &[]).is_err());
+    server.join().unwrap();
 }

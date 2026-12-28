@@ -11,6 +11,11 @@ pub mod urf;
 
 use renku_ipp::model::{ColorMode, DuplexMode};
 
+pub const MAX_DECODE_PAGES: usize = 1_000;
+pub const MAX_DECODE_WIDTH_PX: u32 = 12_000;
+pub const MAX_DECODE_HEIGHT_PX: u32 = 18_000;
+pub const MAX_DECODE_PAGE_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageSpec {
     pub width_px: u32,

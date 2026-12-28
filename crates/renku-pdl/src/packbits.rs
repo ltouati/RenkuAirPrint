@@ -3,20 +3,42 @@
 
 #![forbid(unsafe_code)]
 
+use crate::{
+    MAX_DECODE_HEIGHT_PX, MAX_DECODE_PAGE_BYTES, MAX_DECODE_WIDTH_PX,
+};
 use std::io::Write;
 
-/// Encode a single scanline using Apple URF / PWG 5102.4 PackBits RLE.
+/// Encode a single scanline using Apple URF / PWG 5102.4 PackBits RLE in O(width).
 /// - `0x00..=0x7F` (0..=127): repeat the following pixel `code + 1` times (1..=128).
 /// - `0x80` (128, URF only when `allow_urf_white_eol`): fill remaining pixels with white (`0xFF`).
 /// - `0x81..=0xFF` (129..=255): copy `257 - code` (2..=128) literal pixels.
 pub fn encode_scanline(pixels: &[u8], bpp: usize, allow_urf_white_eol: bool, out: &mut Vec<u8>) {
-    debug_assert!(bpp == 1 || bpp == 3);
-    debug_assert!(pixels.len().is_multiple_of(bpp));
+    assert!(bpp == 1 || bpp == 3, "PackBits bpp must be 1 or 3");
+    assert!(
+        pixels.len().is_multiple_of(bpp),
+        "scanline length must be a multiple of bpp"
+    );
     let width = pixels.len() / bpp;
-    let mut x = 0usize;
 
+    // Precompute the earliest x where all remaining pixels [x..width] are pure white (0xFF) in O(W).
+    let white_tail_x = if allow_urf_white_eol {
+        let mut wt = width;
+        while wt > 0 {
+            let px = &pixels[(wt - 1) * bpp..wt * bpp];
+            if px.iter().all(|&b| b == 0xFF) {
+                wt -= 1;
+            } else {
+                break;
+            }
+        }
+        wt
+    } else {
+        usize::MAX
+    };
+
+    let mut x = 0usize;
     while x < width {
-        if allow_urf_white_eol && pixels[x * bpp..].iter().all(|&b| b == 0xFF) {
+        if allow_urf_white_eol && x >= white_tail_x {
             out.push(0x80);
             return;
         }
@@ -43,7 +65,7 @@ pub fn encode_scanline(pixels: &[u8], bpp: usize, allow_urf_white_eol: bool, out
         let lit_start = x;
         let mut lit_count = 1usize;
         while x + lit_count < width && lit_count < 128 {
-            if allow_urf_white_eol && pixels[(x + lit_count) * bpp..].iter().all(|&b| b == 0xFF) {
+            if allow_urf_white_eol && x + lit_count >= white_tail_x {
                 break;
             }
             if x + lit_count + 1 < width {
@@ -77,6 +99,12 @@ pub fn write_compressed_raster_lines<W: Write>(
     bpp: usize,
     allow_urf_white_eol: bool,
 ) -> Result<(), String> {
+    if bpp != 1 && bpp != 3 {
+        return Err(format!("unsupported raster bpp: {bpp}"));
+    }
+    if width_px == 0 || height_px == 0 {
+        return Err("raster dimensions must be non-zero".into());
+    }
     let stride = width_px
         .checked_mul(bpp)
         .ok_or_else(|| "raster stride overflow".to_string())?;
@@ -121,7 +149,16 @@ pub fn decode_scanline(
     bpp: usize,
     allow_urf_white_eol: bool,
 ) -> Result<(Vec<u8>, usize), String> {
-    let mut out = Vec::with_capacity(width_px * bpp);
+    if bpp != 1 && bpp != 3 {
+        return Err(format!("unsupported raster bpp: {bpp}"));
+    }
+    if width_px == 0 || width_px > MAX_DECODE_WIDTH_PX as usize {
+        return Err(format!("invalid raster scanline width: {width_px}"));
+    }
+    let line_bytes = width_px
+        .checked_mul(bpp)
+        .ok_or_else(|| "scanline byte length overflow".to_string())?;
+    let mut out = Vec::with_capacity(line_bytes);
     let mut pos = 0usize;
     let mut pixels_written = 0usize;
 
@@ -177,8 +214,30 @@ pub fn decode_compressed_raster_lines(
     bpp: usize,
     allow_urf_white_eol: bool,
 ) -> Result<(Vec<u8>, usize), String> {
-    let stride = width_px * bpp;
-    let mut pixels = Vec::with_capacity(stride * height_px);
+    if bpp != 1 && bpp != 3 {
+        return Err(format!("unsupported raster bpp: {bpp}"));
+    }
+    if width_px == 0
+        || height_px == 0
+        || width_px > MAX_DECODE_WIDTH_PX as usize
+        || height_px > MAX_DECODE_HEIGHT_PX as usize
+    {
+        return Err(format!(
+            "invalid raster page dimensions: {width_px}x{height_px}"
+        ));
+    }
+    let stride = width_px
+        .checked_mul(bpp)
+        .ok_or_else(|| "raster stride overflow".to_string())?;
+    let total_bytes = stride
+        .checked_mul(height_px)
+        .ok_or_else(|| "raster page size overflow".to_string())?;
+    if total_bytes > MAX_DECODE_PAGE_BYTES {
+        return Err(format!(
+            "raster page exceeds MAX_DECODE_PAGE_BYTES ({total_bytes} bytes)"
+        ));
+    }
+    let mut pixels = Vec::with_capacity(total_bytes);
     let mut pos = 0usize;
     let mut y = 0usize;
 

@@ -13,11 +13,41 @@ Test Page	AirPrint	\t	Testseite
 Remove	AirPrint	\t	Entfernen
 Trust & Add	AirPrint	\t	Vertrauen & Hinzufügen
 Cancel	AirPrint	\t	Abbrechen
+Encrypted	AirPrint	\t	Verschlüsselt
+Color	AirPrint	\t	Farbe
+Black & White	AirPrint	\t	Schwarzweiß
+Two-sided	AirPrint	\t	Beidseitig
+Black	AirPrint	\t	Schwarz
+Cyan	AirPrint	\t	Cyan
+Magenta	AirPrint	\t	Magenta
+Yellow	AirPrint	\t	Gelb
+Completed	AirPrint	\t	Fertig
+Printing	AirPrint	\t	Druckt
+Waiting	AirPrint	\t	Wartet
+Canceled	AirPrint	\t	Abgebrochen
+Failed	AirPrint	\t	Fehlgeschlagen
+1 page	AirPrint	\t	1 Seite
+pages	AirPrint	\t	Seiten
+Trust printer certificate:	AirPrint	\t	Druckerzertifikat vertrauen:
+Certificate fingerprint	AirPrint	\t	Zertifikats-Fingerabdruck
+Scan Again	AirPrint	\t	Erneut suchen
+No AirPrint printers added yet.	AirPrint	\t	Noch keine AirPrint-Drucker hinzugefügt.
+Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint	\t	Stellen Sie sicher, dass der Drucker eingeschaltet und im selben WLAN ist.
 Printer removed	AirPrint	\t	Drucker entfernt
+Print job canceled	AirPrint	\t	Druckauftrag abgebrochen
+Saving printer...	AirPrint	\t	Drucker wird gespeichert...
+Connecting to	AirPrint	\t	Verbindung zu
+Sending test page to	AirPrint	\t	Testseite wird gesendet an
+Test page sent	AirPrint	\t	Testseite gesendet
+Test page failed	AirPrint	\t	Testseite fehlgeschlagen
+Could not connect to printer	AirPrint	\t	Verbindung zum Drucker fehlgeschlagen
+Could not save printer	AirPrint	\t	Drucker konnte nicht gespeichert werden
+Could not remove printer	AirPrint	\t	Drucker konnte nicht entfernt werden
+Could not cancel job	AirPrint	\t	Auftrag konnte nicht abgebrochen werden
 Scanning local network...	AirPrint	\t	Lokales Netzwerk wird durchsucht...
 No nearby printers found	AirPrint	\t	Keine Drucker gefunden
 nearby printer(s)	AirPrint	\t	Drucker gefunden
-Approve printer certificate to finish setup	AirPrint	\t	Druckerzertifikat bestätigen, um abzuschließen
+Verify the printer certificate to finish setup	AirPrint	\t	Druckerzertifikat prüfen, um abzuschließen
 No AirPrint printers added yet. Pick one below.	AirPrint	\t	Noch keine AirPrint-Drucker hinzugefügt. Wählen Sie unten einen aus.
 Looking for AirPrint printers on your network...	AirPrint	\t	Suche nach AirPrint-Druckern im Netzwerk...
 No new printers found on the local network.	AirPrint	\t	Keine neuen Drucker im lokalen Netzwerk gefunden.

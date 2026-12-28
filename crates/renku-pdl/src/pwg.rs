@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::PageSpec;
+use crate::{
+    MAX_DECODE_HEIGHT_PX, MAX_DECODE_PAGES, MAX_DECODE_WIDTH_PX, PageSpec,
+};
 use crate::packbits::{decode_compressed_raster_lines, write_compressed_raster_lines};
 use renku_ipp::model::{ColorMode, DuplexMode};
 use std::io::Write;
@@ -73,10 +75,15 @@ impl<W: Write> PwgRasterEncoder<W> {
         put_u32(&mut hdr, 396, 0); // ColorOrder = chunky
         put_u32(&mut hdr, 400, colorspace);
         put_u32(&mut hdr, 420, num_colors);
-        put_u32(&mut hdr, 428, 1); // CrossFeedTransform
-        put_u32(&mut hdr, 432, 1); // FeedTransform
-        put_u32(&mut hdr, 452, 0x00FF_FFFF); // AlternatePrimary
-        put_u32(&mut hdr, 456, 4); // PrintQuality = Normal
+        // PWG 5102.4 Table 5: bytes 424..451 are reserved float block (zeroed);
+        // cupsInteger[0..15] begins at offset 452:
+        //   452 = TotalPageCount (0 = unknown), 456 = CrossFeedTransform,
+        //   460 = FeedTransform, 480 = AlternatePrimary, 484 = PrintQuality
+        put_u32(&mut hdr, 452, 0); // TotalPageCount (0 = streaming/unknown)
+        put_u32(&mut hdr, 456, 1); // CrossFeedTransform
+        put_u32(&mut hdr, 460, 1); // FeedTransform
+        put_u32(&mut hdr, 480, 0x00FF_FFFF); // AlternatePrimary (white)
+        put_u32(&mut hdr, 484, 4); // PrintQuality = Normal
 
         self.writer
             .write_all(&hdr)
@@ -107,6 +114,9 @@ pub fn decode_pwg_pages(data: &[u8]) -> Result<Vec<(PageSpec, Vec<u8>)>, String>
     let mut pos = 4usize;
     let mut pages = Vec::new();
     while pos < data.len() {
+        if pages.len() >= MAX_DECODE_PAGES {
+            return Err("PWG Raster exceeds MAX_DECODE_PAGES".into());
+        }
         if pos + PWG_PAGE_HEADER_BYTES > data.len() {
             return Err("truncated PWG Raster page header".into());
         }
@@ -118,6 +128,13 @@ pub fn decode_pwg_pages(data: &[u8]) -> Result<Vec<(PageSpec, Vec<u8>)>, String>
         let tumble = get_u32(hdr, 368);
         let width_px = get_u32(hdr, 372);
         let height_px = get_u32(hdr, 376);
+        if width_px == 0
+            || height_px == 0
+            || width_px > MAX_DECODE_WIDTH_PX
+            || height_px > MAX_DECODE_HEIGHT_PX
+        {
+            return Err(format!("invalid PWG page dimensions: {width_px}x{height_px}"));
+        }
         let bpp_bits = get_u32(hdr, 388);
         let duplex = match (duplex_flag, tumble) {
             (0, _) => DuplexMode::OneSided,

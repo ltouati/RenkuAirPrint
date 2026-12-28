@@ -5,14 +5,16 @@
 
 use crate::discovery::discover_airprint_printers;
 use crate::ipc::{
-    AirPrintRequest, AirPrintResponse, JobRecord, MAX_JOB_PAGES, MAX_PAGE_BYTES,
+    AirPrintRequest, AirPrintResponse, JobRecord, MAX_JOB_BYTES, MAX_JOB_PAGES, MAX_PAGE_BYTES,
     MAX_PAGE_HEIGHT_PX, MAX_PAGE_WIDTH_PX, PrinterTarget, RasterPageHeader, SubmitTicket,
     read_frame, write_frame,
 };
 use crate::store::{MAX_SAVED_PRINTERS, PrinterStore, valid_printer_id};
 use renku_ipp::client::IppClient;
-use renku_ipp::http::IppEndpoint;
-use renku_ipp::model::{JobTicket, PrinterCapabilities};
+use renku_ipp::http::{
+    IppEndpoint, is_allowed_printer_ip, validate_host_header, validate_resource_path,
+};
+use renku_ipp::model::{ColorMode, JobTicket, PrinterCapabilities};
 use renku_ipp::tls::{TofuPolicy, TrustStore};
 use renku_mdns::client::MdnsClient;
 use renku_pdl::PageSpec;
@@ -21,7 +23,7 @@ use renku_pdl::pdf::{encode_jpeg_page, encode_pdf_document};
 use renku_pdl::pwg::PwgRasterEncoder;
 use renku_pdl::urf::UrfEncoder;
 use std::io::{Cursor, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -31,6 +33,17 @@ use std::time::Duration;
 
 const MAX_CONCURRENT_CLIENTS: usize = 16;
 const MAX_JOB_HISTORY: usize = 64;
+const MAX_TRUST_PINS: usize = 128;
+
+struct ClientSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct AirPrintDaemonHandle {
     pub socket_path: PathBuf,
@@ -49,26 +62,67 @@ impl AirPrintDaemonHandle {
     }
 }
 
+#[derive(Debug, Clone)]
+struct JobEntry {
+    record: JobRecord,
+    target: PrinterTarget,
+}
+
 struct SharedState {
     printers_path: PathBuf,
     trust_path: PathBuf,
+    allow_loopback: bool,
     printers: Mutex<PrinterStore>,
     trust: Mutex<TrustStore>,
-    jobs: Mutex<Vec<JobRecord>>,
+    jobs: Mutex<Vec<JobEntry>>,
     next_job_id: AtomicU64,
 }
 
+fn validate_target(target: &PrinterTarget, allow_loopback: bool) -> Result<String, String> {
+    if target.port == 0 {
+        return Err("invalid printer port 0".into());
+    }
+    if !is_allowed_printer_ip(IpAddr::V4(target.ip), allow_loopback) {
+        return Err(format!(
+            "refusing non-LAN printer address {}",
+            target.ip
+        ));
+    }
+    validate_host_header(&target.host_header)?;
+    let resource_path = if target.resource_path.starts_with('/') {
+        target.resource_path.clone()
+    } else {
+        format!("/{}", target.resource_path)
+    };
+    validate_resource_path(&resource_path)?;
+    Ok(resource_path)
+}
+
+fn valid_trust_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
 impl SharedState {
-    fn open(state_dir: PathBuf) -> Result<Self, String> {
-        std::fs::create_dir_all(&state_dir)
-            .map_err(|e| format!("failed creating state dir: {e}"))?;
+    fn open(state_dir: PathBuf, allow_loopback: bool) -> Result<Self, String> {
+        if let Ok(meta) = std::fs::symlink_metadata(&state_dir) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to open symlink state directory".into());
+            }
+        } else {
+            std::fs::create_dir_all(&state_dir)
+                .map_err(|e| format!("failed creating state dir: {e}"))?;
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let printers_path = state_dir.join("printers.json");
         let trust_path = state_dir.join("trust.json");
-        let printers = PrinterStore::load(&printers_path).unwrap_or_default();
-        let trust = TrustStore::load(&trust_path).unwrap_or_default();
+        let printers = PrinterStore::load(&printers_path)?;
+        let trust = TrustStore::load(&trust_path)?;
         Ok(Self {
             printers_path,
             trust_path,
+            allow_loopback,
             printers: Mutex::new(printers),
             trust: Mutex::new(trust),
             jobs: Mutex::new(Vec::new()),
@@ -81,6 +135,8 @@ impl SharedState {
         target: &PrinterTarget,
         allow_first_use_tls: bool,
     ) -> Result<(IppClient, bool), String> {
+        let resource_path = validate_target(target, self.allow_loopback)?;
+
         let mut ip = target.ip;
         if let Some(inst) = &target.instance_name
             && !inst.is_empty()
@@ -88,6 +144,7 @@ impl SharedState {
             let mdns = MdnsClient::default();
             if let Ok(Some(fresh_ip)) =
                 mdns.resolve_host(&target.host_header, Duration::from_millis(200))
+                && is_allowed_printer_ip(IpAddr::V4(fresh_ip), self.allow_loopback)
             {
                 ip = fresh_ip;
             }
@@ -96,8 +153,16 @@ impl SharedState {
         let pinned_fp = self
             .trust
             .lock()
-            .ok()
-            .and_then(|t| t.get(&trust_key).map(ToString::to_string));
+            .map_err(|_| "trust store lock poisoned".to_string())?
+            .get(&trust_key)
+            .map(ToString::to_string);
+
+        // Never allow silent TLS -> plaintext downgrade when a certificate is already pinned.
+        if pinned_fp.is_some() && !target.use_tls {
+            return Err(
+                "refusing plaintext IPP connection to printer with a pinned TLS certificate".into(),
+            );
+        }
 
         let (tls_policy, is_pinned) = match pinned_fp {
             Some(fp) => (TofuPolicy::StrictPinned { expected_sha256: fp }, true),
@@ -109,11 +174,6 @@ impl SharedState {
             }
         };
 
-        let resource_path = if target.resource_path.starts_with('/') {
-            target.resource_path.clone()
-        } else {
-            format!("/{}", target.resource_path)
-        };
         let endpoint = IppEndpoint {
             addr: SocketAddr::from((ip, target.port)),
             host_header: format!("{}:{}", target.host_header, target.port),
@@ -121,13 +181,17 @@ impl SharedState {
             use_tls: target.use_tls,
             tls_policy,
             timeout: Duration::from_secs(15),
+            allow_loopback: self.allow_loopback,
         };
         Ok((IppClient::new(endpoint, target.ipp_uri()), is_pinned))
     }
 
-    fn record_job(&self, job: JobRecord) {
+    fn record_job(&self, job: JobRecord, target: PrinterTarget) {
         if let Ok(mut list) = self.jobs.lock() {
-            list.push(job);
+            list.push(JobEntry {
+                record: job,
+                target,
+            });
             if list.len() > MAX_JOB_HISTORY {
                 let excess = list.len() - MAX_JOB_HISTORY;
                 list.drain(..excess);
@@ -140,14 +204,41 @@ pub fn spawn_airprintd(
     socket_path: PathBuf,
     state_dir: PathBuf,
 ) -> Result<AirPrintDaemonHandle, String> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating socket dir: {e}"))?;
+    spawn_airprintd_with_options(socket_path, state_dir, false)
+}
+
+pub fn spawn_airprintd_with_options(
+    socket_path: PathBuf,
+    state_dir: PathBuf,
+    allow_loopback: bool,
+) -> Result<AirPrintDaemonHandle, String> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to use symlink socket dir {:?}", parent));
+            }
+        } else {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating socket dir: {e}"))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to unlink symlink socket {:?}", socket_path));
+        }
+        if UnixStream::connect(&socket_path).is_ok() {
+            return Err(format!(
+                "another airprintd instance is already listening on {:?}",
+                socket_path
+            ));
+        }
+        std::fs::remove_file(&socket_path)
+            .map_err(|e| format!("failed removing stale socket {:?}: {e}", socket_path))?;
     }
-    let state = Arc::new(SharedState::open(state_dir)?);
+    let state = Arc::new(SharedState::open(state_dir, allow_loopback)?);
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("failed binding airprintd socket {:?}: {e}", socket_path))?;
     let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
@@ -163,18 +254,35 @@ pub fn spawn_airprintd(
             while !stop_loop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_CLIENTS {
+                        let mut acquired = false;
+                        let mut cur = active_clients.load(Ordering::SeqCst);
+                        while cur < MAX_CONCURRENT_CLIENTS {
+                            match active_clients.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => {
+                                    acquired = true;
+                                    break;
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        if !acquired {
                             drop(stream);
                             continue;
                         }
+                        let guard = ClientSlotGuard {
+                            counter: Arc::clone(&active_clients),
+                        };
                         let st = Arc::clone(&state);
-                        let ctr = Arc::clone(&active_clients);
-                        ctr.fetch_add(1, Ordering::SeqCst);
                         let _ = std::thread::Builder::new()
                             .name("airprintd-client".into())
                             .spawn(move || {
+                                let _guard = guard;
                                 handle_client(stream, st);
-                                ctr.fetch_sub(1, Ordering::SeqCst);
                             });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -232,18 +340,49 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
         AirPrintRequest::TrustCertificate {
             printer_key,
             sha256_hex,
+            replace_existing,
         } => {
-            let resp = if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            let resp = if !valid_trust_key(&printer_key) {
+                AirPrintResponse::Error {
+                    message: "invalid printer trust key".into(),
+                }
+            } else if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 AirPrintResponse::Error {
                     message: "invalid SHA-256 fingerprint".into(),
                 }
             } else {
-                let mut guard = state.trust.lock().unwrap();
-                guard.pin(&printer_key, &sha256_hex);
-                match guard.save_atomic(&state.trust_path) {
-                    Ok(()) => AirPrintResponse::Ok,
-                    Err(message) => AirPrintResponse::Error { message },
+                match state.trust.lock() {
+                    Ok(mut guard) => {
+                        let existing = guard.get(&printer_key).map(ToString::to_string);
+                        if let Some(prev) = existing
+                            && !prev.eq_ignore_ascii_case(&sha256_hex)
+                            && !replace_existing
+                        {
+                            AirPrintResponse::Error {
+                                message: "a different TLS certificate is already pinned for this printer".into(),
+                            }
+                        } else if !guard.pins.contains_key(&printer_key)
+                            && guard.pins.len() >= MAX_TRUST_PINS
+                        {
+                            AirPrintResponse::Error {
+                                message: "maximum trusted certificates reached".into(),
+                            }
+                        } else {
+                            let mut next = guard.clone();
+                            next.pin(&printer_key, &sha256_hex);
+                            match next.save_atomic(&state.trust_path) {
+                                Ok(()) => {
+                                    *guard = next;
+                                    AirPrintResponse::Ok
+                                }
+                                Err(message) => AirPrintResponse::Error { message },
+                            }
+                        }
+                    }
+                    Err(_) => AirPrintResponse::Error {
+                        message: "trust store lock poisoned".into(),
+                    },
                 }
             };
             let _ = write_frame(&mut stream, &resp);
@@ -253,20 +392,32 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                 AirPrintResponse::Error {
                     message: "invalid printer id".into(),
                 }
+            } else if let Err(message) = validate_target(&printer.target, state.allow_loopback) {
+                AirPrintResponse::Error { message }
             } else {
-                let mut guard = state.printers.lock().unwrap();
-                if !guard.printers.contains_key(&printer.id)
-                    && guard.printers.len() >= MAX_SAVED_PRINTERS
-                {
-                    AirPrintResponse::Error {
-                        message: "maximum saved printers reached".into(),
+                match state.printers.lock() {
+                    Ok(mut guard) => {
+                        if !guard.printers.contains_key(&printer.id)
+                            && guard.printers.len() >= MAX_SAVED_PRINTERS
+                        {
+                            AirPrintResponse::Error {
+                                message: "maximum saved printers reached".into(),
+                            }
+                        } else {
+                            let mut next = guard.clone();
+                            next.printers.insert(printer.id.clone(), *printer);
+                            match next.save_atomic(&state.printers_path) {
+                                Ok(()) => {
+                                    *guard = next;
+                                    AirPrintResponse::Ok
+                                }
+                                Err(message) => AirPrintResponse::Error { message },
+                            }
+                        }
                     }
-                } else {
-                    guard.printers.insert(printer.id.clone(), *printer);
-                    match guard.save_atomic(&state.printers_path) {
-                        Ok(()) => AirPrintResponse::Ok,
-                        Err(message) => AirPrintResponse::Error { message },
-                    }
+                    Err(_) => AirPrintResponse::Error {
+                        message: "printer store lock poisoned".into(),
+                    },
                 }
             };
             let _ = write_frame(&mut stream, &resp);
@@ -297,11 +448,21 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
                     message: "invalid printer id".into(),
                 }
             } else {
-                let mut guard = state.printers.lock().unwrap();
-                guard.printers.remove(&id);
-                match guard.save_atomic(&state.printers_path) {
-                    Ok(()) => AirPrintResponse::Ok,
-                    Err(message) => AirPrintResponse::Error { message },
+                match state.printers.lock() {
+                    Ok(mut guard) => {
+                        let mut next = guard.clone();
+                        next.printers.remove(&id);
+                        match next.save_atomic(&state.printers_path) {
+                            Ok(()) => {
+                                *guard = next;
+                                AirPrintResponse::Ok
+                            }
+                            Err(message) => AirPrintResponse::Error { message },
+                        }
+                    }
+                    Err(_) => AirPrintResponse::Error {
+                        message: "printer store lock poisoned".into(),
+                    },
                 }
             };
             let _ = write_frame(&mut stream, &resp);
@@ -310,24 +471,31 @@ fn handle_client(mut stream: UnixStream, state: Arc<SharedState>) {
             let jobs = state
                 .jobs
                 .lock()
-                .map(|g| g.clone())
+                .map(|g| g.iter().map(|e| e.record.clone()).collect())
                 .unwrap_or_default();
             let _ = write_frame(&mut stream, &AirPrintResponse::Jobs { jobs });
         }
         AirPrintRequest::CancelJob {
             local_id,
-            target,
             user_name,
         } => {
-            let remote_id = state
-                .jobs
-                .lock()
-                .ok()
-                .and_then(|g| g.iter().find(|j| j.local_id == local_id).and_then(|j| j.remote_job_id));
-            let resp = match remote_id {
-                Some(jid) => match state.resolve_endpoint(&target, false) {
+            let lookup = state.jobs.lock().ok().and_then(|g| {
+                g.iter()
+                    .find(|j| j.record.local_id == local_id)
+                    .and_then(|j| j.record.remote_job_id.map(|jid| (jid, j.target.clone())))
+            });
+            let resp = match lookup {
+                Some((jid, target)) => match state.resolve_endpoint(&target, false) {
                     Ok((ipp, _)) => match ipp.cancel_job(jid, &user_name) {
-                        Ok(()) => AirPrintResponse::Ok,
+                        Ok(()) => {
+                            if let Ok(mut g) = state.jobs.lock()
+                                && let Some(entry) =
+                                    g.iter_mut().find(|j| j.record.local_id == local_id)
+                            {
+                                entry.record.state = "canceled".into();
+                            }
+                            AirPrintResponse::Ok
+                        }
                         Err(message) => AirPrintResponse::Error { message },
                     },
                     Err(message) => AirPrintResponse::Error { message },
@@ -376,18 +544,34 @@ fn validate_page_header(hdr: RasterPageHeader) -> Result<(PageSpec, usize), Stri
     Ok((spec, total))
 }
 
-fn pick_format(caps: &PrinterCapabilities, ticket: &SubmitTicket) -> Result<SelectedFormat, String> {
+fn pick_format_and_color(
+    caps: &PrinterCapabilities,
+    ticket: &SubmitTicket,
+) -> Result<(SelectedFormat, ColorMode), String> {
+    let prof = negotiate_profile(caps, ticket.dpi, ticket.color_mode)?;
     if let Some(pref) = &ticket.preferred_format {
-        match pref.as_str() {
-            "image/urf" => return Ok(SelectedFormat::Urf),
-            "image/pwg-raster" => return Ok(SelectedFormat::PwgRaster),
-            "application/pdf" => return Ok(SelectedFormat::Pdf),
-            "image/jpeg" => return Ok(SelectedFormat::Jpeg),
-            _ => {}
+        let fmt = match pref.as_str() {
+            "image/urf" => Some(SelectedFormat::Urf),
+            "image/pwg-raster" => Some(SelectedFormat::PwgRaster),
+            "application/pdf" => Some(SelectedFormat::Pdf),
+            "image/jpeg" => Some(SelectedFormat::Jpeg),
+            _ => None,
+        };
+        if let Some(f) = fmt {
+            return Ok((f, prof.color_mode));
         }
     }
-    let prof = negotiate_profile(caps, ticket.dpi, ticket.color_mode)?;
-    Ok(prof.format)
+    Ok((prof.format, prof.color_mode))
+}
+
+fn rgb24_to_gray8(rgb: &[u8]) -> Vec<u8> {
+    let mut gray = Vec::with_capacity(rgb.len() / 3);
+    for px in rgb.as_chunks::<3>().0 {
+        let luma = (77u32 * u32::from(px[0]) + 150u32 * u32::from(px[1]) + 29u32 * u32::from(px[2]))
+            >> 8;
+        gray.push(luma as u8);
+    }
+    gray
 }
 
 fn handle_submit_raster_job(
@@ -423,13 +607,24 @@ fn handle_submit_raster_job(
         }
     };
 
-    let format = match pick_format(&caps, &ticket) {
-        Ok(f) => f,
+    let (format, negotiated_color) = match pick_format_and_color(&caps, &ticket) {
+        Ok(v) => v,
         Err(message) => {
             let _ = write_frame(stream, &AirPrintResponse::Error { message });
             return;
         }
     };
+
+    if format == SelectedFormat::Jpeg && page_count > 1 {
+        let _ = write_frame(
+            stream,
+            &AirPrintResponse::Error {
+                message: "JPEG-only printer cannot accept multi-page jobs in a single document"
+                    .into(),
+            },
+        );
+        return;
+    }
 
     // Acknowledge ready to stream pages
     if write_frame(stream, &AirPrintResponse::ReadyForPages).is_err() {
@@ -437,6 +632,7 @@ fn handle_submit_raster_job(
     }
 
     let mut pages: Vec<(PageSpec, Vec<u8>)> = Vec::with_capacity(page_count as usize);
+    let mut cumulative_bytes: usize = 0;
     for _ in 0..page_count {
         let page_hdr: RasterPageHeader = match read_frame(stream) {
             Ok(h) => h,
@@ -445,10 +641,22 @@ fn handle_submit_raster_job(
                 return;
             }
         };
-        let (spec, expected_bytes) = match validate_page_header(page_hdr) {
+        let (mut spec, expected_bytes) = match validate_page_header(page_hdr) {
             Ok(v) => v,
             Err(message) => {
                 let _ = write_frame(stream, &AirPrintResponse::Error { message });
+                return;
+            }
+        };
+        cumulative_bytes = match cumulative_bytes.checked_add(expected_bytes) {
+            Some(total) if total <= MAX_JOB_BYTES => total,
+            _ => {
+                let _ = write_frame(
+                    stream,
+                    &AirPrintResponse::Error {
+                        message: "job exceeds cumulative MAX_JOB_BYTES (128 MiB)".into(),
+                    },
+                );
                 return;
             }
         };
@@ -461,6 +669,11 @@ fn handle_submit_raster_job(
                 },
             );
             return;
+        }
+        // Honor negotiated monochrome color mode for mono-only printers.
+        if negotiated_color == ColorMode::Monochrome && spec.color_mode == ColorMode::Color {
+            pixels = rgb24_to_gray8(&pixels);
+            spec.color_mode = ColorMode::Monochrome;
         }
         pages.push((spec, pixels));
     }
@@ -494,6 +707,9 @@ fn handle_submit_raster_job(
         SelectedFormat::Jpeg => encode_jpeg_page(pages[0].0, &pages[0].1, 90),
     };
 
+    // Release raw uncompressed page buffers before HTTP upload.
+    drop(pages);
+
     let doc_bytes = match encoded_doc {
         Ok(b) => b,
         Err(message) => {
@@ -507,7 +723,7 @@ fn handle_submit_raster_job(
         user_name: ticket.user_name.clone(),
         document_format: format.mime_type().into(),
         copies: ticket.copies.clamp(1, caps.max_copies),
-        color_mode: ticket.color_mode,
+        color_mode: negotiated_color,
         duplex: ticket.duplex,
         media_name: ticket.media_name.clone(),
         dpi: ticket.dpi as i32,
@@ -516,7 +732,12 @@ fn handle_submit_raster_job(
     let mut cursor = Cursor::new(doc_bytes);
     let submit_res = if caps.supports_create_job {
         ipp.create_job(&ipp_ticket).and_then(|jid| {
-            ipp.send_document_stream(jid, &ipp_ticket.user_name, &ipp_ticket.document_format, &mut cursor)
+            ipp.send_document_stream(
+                jid,
+                &ipp_ticket.user_name,
+                &ipp_ticket.document_format,
+                &mut cursor,
+            )
         })
     } else {
         ipp.print_job_stream(&ipp_ticket, &mut cursor)
@@ -542,7 +763,7 @@ fn handle_submit_raster_job(
                 },
                 detail: status.state_reasons.join(", "),
             };
-            state.record_job(job.clone());
+            state.record_job(job.clone(), target);
             let _ = write_frame(stream, &AirPrintResponse::JobSubmitted { job });
         }
         Err(message) => {
@@ -556,7 +777,7 @@ fn handle_submit_raster_job(
                 state: "failed".into(),
                 detail: message.clone(),
             };
-            state.record_job(job);
+            state.record_job(job, target);
             let _ = write_frame(stream, &AirPrintResponse::Error { message });
         }
     }

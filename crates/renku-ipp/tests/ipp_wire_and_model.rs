@@ -194,6 +194,25 @@ fn rejects_malformed_ipp_and_deeply_nested_collections() {
     }
     no_end.push(0x03);
     assert!(IppMessage::decode(&no_end).is_err());
+
+    // Stray endCollection outside begCollection must be rejected
+    let stray_end = vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x37, 0x00, 0x00, 0x00, 0x00, 0x03,
+    ];
+    assert!(IppMessage::decode(&stray_end).is_err());
+
+    // Delimiter tag inside collection (e.g., 0x03 end-of-attributes) must be rejected
+    let delim_in_col = vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x34, 0x00, 0x01, b'x', 0x00, 0x00,
+        0x03,
+    ];
+    assert!(IppMessage::decode(&delim_in_col).is_err());
+
+    // Excessive attribute groups (> MAX_GROUPS) must be rejected
+    let mut many_groups = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+    many_groups.extend(std::iter::repeat_n(0x04u8, 80));
+    many_groups.push(0x03);
+    assert!(IppMessage::decode(&many_groups).is_err());
 }
 
 #[test]

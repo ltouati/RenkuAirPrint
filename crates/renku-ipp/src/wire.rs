@@ -7,6 +7,7 @@ pub const IPP_VERSION_2_0: u16 = 0x0200;
 pub const MAX_IPP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_COLLECTION_DEPTH: usize = 8;
 pub const MAX_ATTRIBUTES: usize = 8192;
+pub const MAX_GROUPS: usize = 64;
 
 // Delimiter tags (RFC 8010 §3.5.1)
 pub const TAG_OPERATION_ATTRIBUTES: u8 = 0x01;
@@ -405,6 +406,9 @@ impl<'a> Decoder<'a> {
         let mut members: Vec<IppAttribute> = Vec::new();
         loop {
             let tag = self.read_u8()?;
+            if tag <= 0x0F {
+                return Err("unexpected IPP delimiter tag inside collection".into());
+            }
             if tag == TAG_END_COLLECTION {
                 let nlen = usize::from(self.read_u16()?);
                 let _ = self.read_bytes(nlen)?;
@@ -491,11 +495,17 @@ impl IppMessage {
                 break;
             }
             if tag <= 0x0F {
+                if groups.len() >= MAX_GROUPS {
+                    return Err("IPP attribute group count exceeds MAX_GROUPS".into());
+                }
                 groups.push(AttributeGroup {
                     tag,
                     attributes: Vec::new(),
                 });
                 continue;
+            }
+            if tag == TAG_END_COLLECTION || tag == TAG_MEMBER_ATTR_NAME {
+                return Err("unexpected collection tag outside begCollection".into());
             }
             dec.attr_count += 1;
             if dec.attr_count > MAX_ATTRIBUTES {

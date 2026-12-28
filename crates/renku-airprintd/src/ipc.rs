@@ -13,6 +13,7 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_PAGE_WIDTH_PX: u32 = 12_000;
 pub const MAX_PAGE_HEIGHT_PX: u32 = 18_000;
 pub const MAX_PAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_JOB_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_JOB_PAGES: u32 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,10 +57,15 @@ impl PrinterTarget {
     }
 
     pub fn trust_key(&self) -> String {
-        self.uuid
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{}:{}", self.host_header, self.port))
+        if let Some(raw) = &self.uuid {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                let norm = lower.strip_prefix("urn:uuid:").unwrap_or(&lower);
+                return format!("urn:uuid:{norm}");
+            }
+        }
+        format!("{}:{}", self.host_header.to_ascii_lowercase(), self.port)
     }
 }
 
@@ -119,6 +125,8 @@ pub enum AirPrintRequest {
     TrustCertificate {
         printer_key: String,
         sha256_hex: String,
+        #[serde(default)]
+        replace_existing: bool,
     },
     SavePrinter {
         printer: Box<SavedPrinter>,
@@ -138,7 +146,6 @@ pub enum AirPrintRequest {
     ListJobs,
     CancelJob {
         local_id: u64,
-        target: PrinterTarget,
         user_name: String,
     },
 }
@@ -180,7 +187,7 @@ pub fn default_socket_path() -> PathBuf {
     {
         return PathBuf::from(p);
     }
-    std::env::temp_dir().join("renku-airprintd.sock")
+    renku_mdns::ipc::private_runtime_dir().join("renku-airprintd.sock")
 }
 
 pub fn default_state_dir() -> PathBuf {
@@ -189,14 +196,16 @@ pub fn default_state_dir() -> PathBuf {
     {
         return PathBuf::from(p);
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
         let haiku_dir = PathBuf::from(&home).join("config/settings/RenkuAirPrint");
         if PathBuf::from(&home).join("config/settings").exists() {
             return haiku_dir;
         }
         return PathBuf::from(home).join(".config/renku-airprint");
     }
-    std::env::temp_dir().join("renku-airprint")
+    PathBuf::from("/boot/home/config/settings/RenkuAirPrint")
 }
 
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), String> {

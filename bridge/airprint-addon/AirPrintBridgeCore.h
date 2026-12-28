@@ -12,6 +12,9 @@
 namespace renku_airprint {
 
 static constexpr size_t kMaxIpcFrameBytes = 256 * 1024;
+static constexpr uint32_t kMaxRasterWidthPx = 12000;
+static constexpr uint32_t kMaxRasterHeightPx = 18000;
+static constexpr size_t kMaxRasterPageBytes = 128u * 1024u * 1024u;
 
 struct TargetSpec {
 	std::string ip;
@@ -35,10 +38,12 @@ struct JobTicketSpec {
 
 float HundredthsMmToPoints(int32_t hundredthsMm);
 
-bool ConvertBgraToRgb24(const uint8_t* src, size_t srcBytesPerRow,
+bool ValidateRasterDimensions(uint32_t width, uint32_t height, bool color);
+
+bool ConvertBgraToRgb24(const uint8_t* src, size_t srcBytesPerRow, size_t srcTotalBytes,
 	uint32_t width, uint32_t height, std::vector<uint8_t>& outRgb24);
 
-bool ConvertBgraToGray8(const uint8_t* src, size_t srcBytesPerRow,
+bool ConvertBgraToGray8(const uint8_t* src, size_t srcBytesPerRow, size_t srcTotalBytes,
 	uint32_t width, uint32_t height, std::vector<uint8_t>& outGray8);
 
 std::string EscapeJsonString(const std::string& input);

@@ -21,7 +21,7 @@ static void TestUnits()
 	assert(std::fabs(letterW - 612.0f) < 0.05f);
 }
 
-static void TestBgraConversionsWithPaddedStride()
+static void TestBgraConversionsAndBoundsChecking()
 {
 	// 2x2 BGRA image with padded stride of 12 bytes/row (instead of 8)
 	uint8_t bgra[24] = {};
@@ -35,7 +35,7 @@ static void TestBgraConversionsWithPaddedStride()
 	bgra[16] = 50; bgra[17] = 100; bgra[18] = 200; bgra[19] = 0xFF;
 
 	std::vector<uint8_t> rgb;
-	assert(ConvertBgraToRgb24(bgra, 12, 2, 2, rgb));
+	assert(ConvertBgraToRgb24(bgra, 12, sizeof(bgra), 2, 2, rgb));
 	assert(rgb.size() == 12);
 	assert(rgb[0] == 0x11 && rgb[1] == 0x22 && rgb[2] == 0x33);
 	assert(rgb[3] == 0xFF && rgb[4] == 0xFF && rgb[5] == 0xFF);
@@ -43,11 +43,22 @@ static void TestBgraConversionsWithPaddedStride()
 	assert(rgb[9] == 200 && rgb[10] == 100 && rgb[11] == 50);
 
 	std::vector<uint8_t> gray;
-	assert(ConvertBgraToGray8(bgra, 12, 2, 2, gray));
+	assert(ConvertBgraToGray8(bgra, 12, sizeof(bgra), 2, 2, gray));
 	assert(gray.size() == 4);
 	assert(gray[1] == 255); // pure white preserved
 	assert(gray[2] == 0);   // pure black preserved
 	assert(gray[3] > 100 && gray[3] < 140);
+
+	// Reject truncated srcTotalBytes (prevents OOB read on mismatched stride/height)
+	assert(!ConvertBgraToRgb24(bgra, 12, 16, 2, 2, rgb));
+	assert(!ConvertBgraToGray8(bgra, 12, 16, 2, 2, gray));
+
+	// Reject stride smaller than width * 4
+	assert(!ConvertBgraToRgb24(bgra, 4, sizeof(bgra), 2, 2, rgb));
+
+	// Reject oversized dimensions exceeding byte budget
+	assert(!ValidateRasterDimensions(12000, 18000, true));
+	assert(ValidateRasterDimensions(2480, 3508, true));
 }
 
 static void TestJsonEscapingAndPayloads()
@@ -90,7 +101,7 @@ static void TestIpcFramingOverSocketpair()
 int main()
 {
 	TestUnits();
-	TestBgraConversionsWithPaddedStride();
+	TestBgraConversionsAndBoundsChecking();
 	TestJsonEscapingAndPayloads();
 	TestIpcFramingOverSocketpair();
 	std::puts("[OK] All AirPrintBridgeCore C++ tests passed");

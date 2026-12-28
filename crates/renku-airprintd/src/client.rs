@@ -80,9 +80,19 @@ impl AirPrintClient {
     }
 
     pub fn trust_certificate(&self, printer_key: &str, sha256_hex: &str) -> Result<(), String> {
+        self.trust_certificate_with_replace(printer_key, sha256_hex, false)
+    }
+
+    pub fn trust_certificate_with_replace(
+        &self,
+        printer_key: &str,
+        sha256_hex: &str,
+        replace_existing: bool,
+    ) -> Result<(), String> {
         match self.call(&AirPrintRequest::TrustCertificate {
             printer_key: printer_key.to_string(),
             sha256_hex: sha256_hex.to_string(),
+            replace_existing,
         })? {
             AirPrintResponse::Ok => Ok(()),
             AirPrintResponse::Error { message } => Err(message),
@@ -167,6 +177,17 @@ impl AirPrintClient {
             AirPrintResponse::Jobs { jobs } => Ok(jobs),
             AirPrintResponse::Error { message } => Err(message),
             other => Err(format!("unexpected list_jobs response: {other:?}")),
+        }
+    }
+
+    pub fn cancel_job(&self, local_id: u64, user_name: &str) -> Result<(), String> {
+        match self.call(&AirPrintRequest::CancelJob {
+            local_id,
+            user_name: user_name.to_string(),
+        })? {
+            AirPrintResponse::Ok => Ok(()),
+            AirPrintResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected cancel_job response: {other:?}")),
         }
     }
 }

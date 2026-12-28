@@ -12,6 +12,19 @@ use std::io::Write;
 
 /// Encode a single raster page to JPEG (`image/jpeg`) for photo-only printers.
 pub fn encode_jpeg_page(spec: PageSpec, pixels: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+    if spec.width_px == 0 || spec.height_px == 0 {
+        return Err("JPEG dimensions must be non-zero".into());
+    }
+    let expected = spec
+        .bytes_per_line()?
+        .checked_mul(spec.height_px as usize)
+        .ok_or_else(|| "JPEG pixel buffer size overflow".to_string())?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "JPEG pixel buffer size mismatch: expected {expected}, got {}",
+            pixels.len()
+        ));
+    }
     let w = u16::try_from(spec.width_px).map_err(|_| "JPEG width exceeds u16::MAX".to_string())?;
     let h = u16::try_from(spec.height_px).map_err(|_| "JPEG height exceeds u16::MAX".to_string())?;
     let color = match spec.color_mode {
@@ -62,7 +75,13 @@ pub fn encode_pdf_document(pages: &[(PageSpec, &[u8])]) -> Result<Vec<u8>, Strin
     out.extend_from_slice(pages_dict.as_bytes());
 
     for (i, (spec, pixels)) in pages.iter().enumerate() {
-        let expected = spec.bytes_per_line()? * (spec.height_px as usize);
+        if spec.width_px == 0 || spec.height_px == 0 {
+            return Err("PDF page dimensions must be non-zero".into());
+        }
+        let expected = spec
+            .bytes_per_line()?
+            .checked_mul(spec.height_px as usize)
+            .ok_or_else(|| "PDF pixel buffer size overflow".to_string())?;
         if pixels.len() != expected {
             return Err("PDF page pixel buffer size mismatch".into());
         }

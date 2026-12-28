@@ -10,9 +10,14 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureSc
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TofuPolicy {
@@ -38,18 +43,44 @@ impl TrustStore {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create trust store dir: {e}"))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    return Err("refusing to save trust store into symlink directory".into());
+                }
+            } else {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create trust store dir: {e}"))?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("failed to serialize trust store: {e}"))?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, &json)
-            .map_err(|e| format!("failed to write temp trust store: {e}"))?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("failed to atomically replace trust store: {e}"))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let write_res: Result<(), String> = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("failed to create temp trust store: {e}"))?;
+            f.write_all(&json)
+                .map_err(|e| format!("failed to write temp trust store: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to sync temp trust store: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to atomically replace trust store: {e}"));
+        }
         Ok(())
     }
 

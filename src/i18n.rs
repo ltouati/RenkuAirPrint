@@ -16,12 +16,21 @@ const fn o_nofollow_nonblock() -> i32 {
     0x20000 | 0x800
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const fn o_nofollow_nonblock() -> i32 {
+    0x10000 | 0x800
+}
+
 #[cfg(target_os = "haiku")]
 const fn o_nofollow_nonblock() -> i32 {
     0x0008_0000 | 0x0000_0080
 }
 
-#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "haiku")))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    target_os = "haiku"
+)))]
 const fn o_nofollow_nonblock() -> i32 {
     0
 }
@@ -70,10 +79,24 @@ impl Catalog {
     }
 }
 
-fn normalize_lang(raw: &str) -> String {
-    let base = raw.split(['.', '@', '_']).next().unwrap_or("en");
+pub fn normalize_lang(raw: &str) -> String {
+    let base = raw.split(['.', '@', '_', '-']).next().unwrap_or("en");
     match base.to_ascii_lowercase().as_str() {
         "fr" | "de" | "es" | "ja" | "en" => base.to_ascii_lowercase(),
         _ => "en".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_posix_and_bcp47_locales() {
+        assert_eq!(normalize_lang("fr_FR.UTF-8"), "fr");
+        assert_eq!(normalize_lang("fr-FR"), "fr");
+        assert_eq!(normalize_lang("de-DE@euro"), "de");
+        assert_eq!(normalize_lang("ja_JP"), "ja");
+        assert_eq!(normalize_lang("zz_ZZ"), "en");
     }
 }

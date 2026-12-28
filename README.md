@@ -8,6 +8,10 @@ Pure-Rust (`#![forbid(unsafe_code)]`) **AirPrint & IPP Everywhere** driverless p
 |---|---|
 | ![RenkuAirPrint Light](docs/screenshots/light-printers.png) | ![RenkuAirPrint Dark](docs/screenshots/dark-printers.png) |
 
+| Print Queue (Light) | TLS Certificate Verification (Dark) |
+|---|---|
+| ![RenkuAirPrint Queue](docs/screenshots/light-queue.png) | ![RenkuAirPrint Certificate Verification](docs/screenshots/dark-tofu.png) |
+
 ## Architecture
 
 ```text

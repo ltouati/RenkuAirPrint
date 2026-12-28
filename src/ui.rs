@@ -4,13 +4,13 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
-    div, px, rgb,
+    Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Render, Styled, Window, div, px, rgb,
 };
 use renku_airprint::i18n::Catalog;
 use renku_airprint::spool::{
-    format_fingerprint_preview, haiku_printers_dir, register_haiku_printer_folder,
-    slugify_printer_id,
+    choose_default_dpi, format_fingerprint_lines, haiku_printers_dir,
+    register_haiku_printer_folder, slugify_printer_id, unregister_haiku_printer_folder,
 };
 use renku_airprintd::client::AirPrintClient;
 use renku_airprintd::ipc::{
@@ -18,16 +18,43 @@ use renku_airprintd::ipc::{
 };
 use renku_ipp::model::{ColorMode, DuplexMode, MarkerInfo, PrinterCapabilities, Resolution};
 use renku_kit::HaikuTheme;
-use renku_kit::controls::{renku_badge, renku_separator};
-use renku_kit::theme::{B_DARKEN_1_TINT, tint_color};
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AirPrintTab {
+    #[default]
     Printers,
     Queue,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AirPrintLaunchOpts {
+    pub demo_mode: bool,
+    pub demo_tofu: bool,
+    pub empty_mode: bool,
+    pub initial_tab: AirPrintTab,
+}
+
+#[derive(Clone, Copy)]
+struct AirPrintPalette {
+    bg: u32,
+    card: u32,
+    control: u32,
+    control_hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    accent_hover: u32,
+    badge_bg: u32,
+    badge_text: u32,
+    success_bg: u32,
+    success_text: u32,
+    warn_bg: u32,
+    warn_border: u32,
+    track_bg: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -47,10 +74,23 @@ enum BgEvent {
         printer: Box<DiscoveredPrinter>,
         result: Box<ProbeOutcome>,
     },
+    PrinterAdded {
+        saved: Box<SavedPrinter>,
+        warning: Option<String>,
+    },
+    PrinterRemoved {
+        id: String,
+        warning: Option<String>,
+    },
+    JobCanceled {
+        local_id: u64,
+    },
     StatusNote(String),
+    StatusError(String),
 }
 
 pub struct AirPrintView {
+    focus_handle: FocusHandle,
     theme: HaikuTheme,
     catalog: Catalog,
     active_tab: AirPrintTab,
@@ -60,37 +100,51 @@ pub struct AirPrintView {
     jobs: Vec<JobRecord>,
     scanning: bool,
     status_message: String,
+    status_is_error: bool,
     pending_tls: Option<PendingTlsApproval>,
     rx: Receiver<BgEvent>,
     tx: mpsc::SyncSender<BgEvent>,
+}
+
+impl Focusable for AirPrintView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl AirPrintView {
     pub fn new(
         theme: HaikuTheme,
         catalog: Catalog,
-        demo_mode: bool,
-        _window: &mut Window,
+        launch: AirPrintLaunchOpts,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         let (tx, rx) = mpsc::sync_channel(32);
+        let ready_text = catalog.tr("Ready").to_string();
         let mut view = Self {
+            focus_handle,
             theme,
             catalog,
-            active_tab: AirPrintTab::Printers,
+            active_tab: launch.initial_tab,
             client: AirPrintClient::default(),
             discovered: Vec::new(),
             saved: Vec::new(),
             jobs: Vec::new(),
             scanning: false,
-            status_message: String::new(),
+            status_message: ready_text,
+            status_is_error: false,
             pending_tls: None,
             rx,
             tx,
         };
 
-        if demo_mode {
-            view.populate_demo_data();
+        if launch.demo_mode {
+            view.populate_demo_data(launch.demo_tofu);
+        } else if launch.empty_mode {
+            view.status_message = view.catalog.tr("No nearby printers found").to_string();
         } else {
             view.trigger_refresh(cx);
         }
@@ -118,9 +172,92 @@ impl AirPrintView {
         view
     }
 
-    fn populate_demo_data(&mut self) {
+    fn palette(&self) -> AirPrintPalette {
+        if self.theme.is_dark() {
+            AirPrintPalette {
+                bg: 0x1A1C20,
+                card: 0x252830,
+                control: 0x2F3440,
+                control_hover: 0x3A404F,
+                border: 0x393E4A,
+                text: 0xF1F4F8,
+                muted: 0x9AA3B2,
+                accent: 0x3B82F6,
+                accent_hover: 0x2563EB,
+                badge_bg: 0x2E3B52,
+                badge_text: 0xA5C8FF,
+                success_bg: 0x1E3A2A,
+                success_text: 0x6EE7B7,
+                warn_bg: 0x2C271B,
+                warn_border: 0xD99B26,
+                track_bg: 0x16181D,
+            }
+        } else {
+            AirPrintPalette {
+                bg: 0xF2F3F5,
+                card: 0xFFFFFF,
+                control: 0xF4F5F7,
+                control_hover: 0xE6E9EE,
+                border: 0xD4D8DF,
+                text: 0x1B1F26,
+                muted: 0x5A6370,
+                accent: 0x336698,
+                accent_hover: 0x28537D,
+                badge_bg: 0xE8F0FA,
+                badge_text: 0x234E7A,
+                success_bg: 0xE6F6EC,
+                success_text: 0x176B3A,
+                warn_bg: 0xFDF8EB,
+                warn_border: 0xC88A1E,
+                track_bg: 0xE3E6EC,
+            }
+        }
+    }
+
+    fn populate_demo_data(&mut self, show_tofu: bool) {
         let ip1 = Ipv4Addr::new(192, 168, 86, 42);
         let ip2 = Ipv4Addr::new(192, 168, 86, 77);
+        let hp_caps = PrinterCapabilities {
+            name: "Office HP 9010".into(),
+            make_and_model: "HP OfficeJet Pro 9010".into(),
+            uuid: Some("urn:uuid:54525320-1111-2222-3333-444455556666".into()),
+            state: 3,
+            state_reasons: vec!["none".into()],
+            document_formats: vec!["image/urf".into(), "application/pdf".into()],
+            urf_supported: vec!["W8".into(), "SRGB24".into(), "RS300-600".into()],
+            pwg_resolutions: vec![],
+            resolutions: vec![Resolution {
+                x_dpi: 300,
+                y_dpi: 300,
+            }],
+            media_sizes: vec![],
+            default_media: Some("iso_a4_210x297mm".into()),
+            color_modes: vec![ColorMode::Color, ColorMode::Monochrome],
+            default_color: ColorMode::Color,
+            duplex_modes: vec![DuplexMode::OneSided, DuplexMode::TwoSidedLongEdge],
+            default_duplex: DuplexMode::TwoSidedLongEdge,
+            max_copies: 99,
+            supports_create_job: true,
+            markers: vec![
+                MarkerInfo {
+                    name: "Black".into(),
+                    level: 84,
+                },
+                MarkerInfo {
+                    name: "Cyan".into(),
+                    level: 62,
+                },
+                MarkerInfo {
+                    name: "Magenta".into(),
+                    level: 48,
+                },
+                MarkerInfo {
+                    name: "Yellow".into(),
+                    level: 71,
+                },
+            ],
+        };
+
         self.saved = vec![SavedPrinter {
             id: "office-hp-9010".into(),
             name: "Office HP 9010".into(),
@@ -134,49 +271,10 @@ impl AirPrintView {
                 instance_name: Some("Office HP 9010._ipps._tcp.local".into()),
                 uuid: Some("urn:uuid:54525320-1111-2222-3333-444455556666".into()),
             },
-            capabilities: Some(PrinterCapabilities {
-                name: "Office HP 9010".into(),
-                make_and_model: "HP OfficeJet Pro 9010".into(),
-                uuid: Some("urn:uuid:54525320-1111-2222-3333-444455556666".into()),
-                state: 3,
-                state_reasons: vec!["none".into()],
-                document_formats: vec!["image/urf".into(), "application/pdf".into()],
-                urf_supported: vec!["W8".into(), "SRGB24".into(), "RS300-600".into()],
-                pwg_resolutions: vec![],
-                resolutions: vec![Resolution {
-                    x_dpi: 300,
-                    y_dpi: 300,
-                }],
-                media_sizes: vec![],
-                default_media: Some("iso_a4_210x297mm".into()),
-                color_modes: vec![ColorMode::Color, ColorMode::Monochrome],
-                default_color: ColorMode::Color,
-                duplex_modes: vec![DuplexMode::OneSided, DuplexMode::TwoSidedLongEdge],
-                default_duplex: DuplexMode::TwoSidedLongEdge,
-                max_copies: 99,
-                supports_create_job: true,
-                markers: vec![
-                    MarkerInfo {
-                        name: "Black".into(),
-                        level: 84,
-                    },
-                    MarkerInfo {
-                        name: "Cyan".into(),
-                        level: 62,
-                    },
-                    MarkerInfo {
-                        name: "Magenta".into(),
-                        level: 48,
-                    },
-                    MarkerInfo {
-                        name: "Yellow".into(),
-                        level: 71,
-                    },
-                ],
-            }),
+            capabilities: Some(hp_caps.clone()),
         }];
 
-        self.discovered = vec![DiscoveredPrinter {
+        let brother = DiscoveredPrinter {
             name: "Studio Brother Laser".into(),
             model: "Brother HL-L2395DW".into(),
             instance_name: "Studio Brother Laser._ipps._tcp.local".into(),
@@ -191,7 +289,23 @@ impl AirPrintView {
             color: false,
             duplex: true,
             note: Some("2nd Floor".into()),
-        }];
+        };
+        self.discovered = vec![brother.clone()];
+
+        if show_tofu {
+            self.pending_tls = Some(PendingTlsApproval {
+                printer: brother,
+                capabilities: hp_caps,
+                fingerprint:
+                    "9b74c9897bac770ffc029102a200c5de3f1a4e8c92b014d56a7c33881122aabb".into(),
+            });
+            self.status_message = self
+                .catalog
+                .tr("Verify the printer certificate to finish setup")
+                .to_string();
+        } else {
+            self.status_message = self.catalog.tr("Ready").to_string();
+        }
 
         self.jobs = vec![
             JobRecord {
@@ -202,7 +316,7 @@ impl AirPrintView {
                 pages: 4,
                 document_format: "image/urf".into(),
                 state: "completed".into(),
-                detail: "job-completed-successfully".into(),
+                detail: String::new(),
             },
             JobRecord {
                 local_id: 2,
@@ -212,10 +326,9 @@ impl AirPrintView {
                 pages: 1,
                 document_format: "image/urf".into(),
                 state: "processing".into(),
-                detail: "printing".into(),
+                detail: String::new(),
             },
         ];
-        self.status_message = self.catalog.tr("Ready").to_string();
     }
 
     fn drain_bg_events(&mut self) -> bool {
@@ -226,6 +339,7 @@ impl AirPrintView {
                 BgEvent::Discovered(list) => {
                     self.scanning = false;
                     self.discovered = list;
+                    self.status_is_error = false;
                     self.status_message = if self.discovered.is_empty() {
                         self.catalog.tr("No nearby printers found").to_string()
                     } else {
@@ -249,20 +363,57 @@ impl AirPrintView {
                             capabilities: caps,
                             fingerprint: fp,
                         });
+                        self.status_is_error = false;
                         self.status_message = self
                             .catalog
-                            .tr("Approve printer certificate to finish setup")
+                            .tr("Verify the printer certificate to finish setup")
                             .to_string();
                     }
                     Ok((caps, _, _)) => {
-                        self.finish_add_printer(*printer, caps);
+                        self.spawn_finish_add_printer(*printer, caps, None);
                     }
                     Err(e) => {
-                        self.status_message = format!("Setup failed: {e}");
+                        self.status_is_error = true;
+                        self.status_message =
+                            format!("{}: {e}", self.catalog.tr("Could not connect to printer"));
                     }
                 },
+                BgEvent::PrinterAdded { saved, warning } => {
+                    let name = saved.name.clone();
+                    self.saved.retain(|p| p.id != saved.id);
+                    self.saved.push(*saved);
+                    if let Some(warn) = warning {
+                        self.status_is_error = true;
+                        self.status_message = warn;
+                    } else {
+                        self.status_is_error = false;
+                        self.status_message = format!("{} {}", self.catalog.tr("Added"), name);
+                    }
+                }
+                BgEvent::PrinterRemoved { id, warning } => {
+                    self.saved.retain(|p| p.id != id);
+                    if let Some(warn) = warning {
+                        self.status_is_error = true;
+                        self.status_message = warn;
+                    } else {
+                        self.status_is_error = false;
+                        self.status_message = self.catalog.tr("Printer removed").to_string();
+                    }
+                }
+                BgEvent::JobCanceled { local_id } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.local_id == local_id) {
+                        job.state = "canceled".into();
+                    }
+                    self.status_is_error = false;
+                    self.status_message = self.catalog.tr("Print job canceled").to_string();
+                }
                 BgEvent::StatusNote(note) => {
+                    self.status_is_error = false;
                     self.status_message = note;
+                }
+                BgEvent::StatusError(err) => {
+                    self.status_is_error = true;
+                    self.status_message = err;
                 }
             }
         }
@@ -270,7 +421,11 @@ impl AirPrintView {
     }
 
     fn trigger_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
         self.scanning = true;
+        self.status_is_error = false;
         self.status_message = self.catalog.tr("Scanning local network...").to_string();
         let tx = self.tx.clone();
         let client = self.client.clone();
@@ -286,7 +441,6 @@ impl AirPrintView {
                     let _ = tx.send(BgEvent::Discovered(list));
                 }
                 Err(_) => {
-                    // Fallback direct discovery if daemon isn't running yet
                     let direct = renku_airprintd::discovery::discover_airprint_printers(
                         Duration::from_millis(600),
                     );
@@ -298,7 +452,8 @@ impl AirPrintView {
     }
 
     fn start_add_discovered(&mut self, printer: DiscoveredPrinter, cx: &mut Context<Self>) {
-        self.status_message = format!("Connecting to {}...", printer.name);
+        self.status_is_error = false;
+        self.status_message = format!("{} {}...", self.catalog.tr("Connecting to"), printer.name);
         let target = PrinterTarget {
             ip: printer.ip,
             port: printer.port,
@@ -320,10 +475,15 @@ impl AirPrintView {
         cx.notify();
     }
 
-    fn finish_add_printer(&mut self, printer: DiscoveredPrinter, caps: PrinterCapabilities) {
+    fn spawn_finish_add_printer(
+        &mut self,
+        printer: DiscoveredPrinter,
+        caps: PrinterCapabilities,
+        trust_fp: Option<String>,
+    ) {
         let saved = SavedPrinter {
             id: slugify_printer_id(&printer.name),
-            name: printer.name.clone(),
+            name: printer.name,
             model: caps.make_and_model.clone(),
             target: PrinterTarget {
                 ip: printer.ip,
@@ -336,71 +496,116 @@ impl AirPrintView {
             },
             capabilities: Some(caps),
         };
-        let _ = self.client.save_printer(saved.clone());
-        let _ = register_haiku_printer_folder(&haiku_printers_dir(), &saved);
-        self.saved.retain(|p| p.id != saved.id);
-        self.saved.push(saved);
-        self.status_message = format!("Added {}", printer.name);
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let save_err_prefix = self.catalog.tr("Could not save printer").to_string();
+        std::thread::spawn(move || {
+            if let Some(fp) = trust_fp
+                && let Err(e) = client.trust_certificate(&saved.target.trust_key(), &fp)
+            {
+                let _ = tx.send(BgEvent::StatusError(format!("{save_err_prefix}: {e}")));
+                return;
+            }
+            if let Err(e) = client.save_printer(saved.clone()) {
+                let _ = tx.send(BgEvent::StatusError(format!("{save_err_prefix}: {e}")));
+                return;
+            }
+            let warning = register_haiku_printer_folder(&haiku_printers_dir(), &saved)
+                .err()
+                .map(|e| format!("{save_err_prefix}: {e}"));
+            let _ = tx.send(BgEvent::PrinterAdded {
+                saved: Box::new(saved),
+                warning,
+            });
+        });
     }
 
     fn approve_pending_tls(&mut self, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending_tls.take() {
-            let target = PrinterTarget {
-                ip: pending.printer.ip,
-                port: pending.printer.port,
-                host_header: pending.printer.hostname.clone(),
-                resource_path: pending.printer.resource_path.clone(),
-                use_tls: pending.printer.use_tls,
-                instance_name: Some(pending.printer.instance_name.clone()),
-                uuid: pending.capabilities.uuid.clone().or(pending.printer.uuid.clone()),
-            };
-            let _ = self
-                .client
-                .trust_certificate(&target.trust_key(), &pending.fingerprint);
-            self.finish_add_printer(pending.printer, pending.capabilities);
+            self.status_is_error = false;
+            self.status_message = self.catalog.tr("Saving printer...").to_string();
+            self.spawn_finish_add_printer(
+                pending.printer,
+                pending.capabilities,
+                Some(pending.fingerprint),
+            );
             cx.notify();
         }
     }
 
     fn print_test_page(&mut self, printer: SavedPrinter, cx: &mut Context<Self>) {
-        self.status_message = format!("Sending test page to {}...", printer.name);
+        self.status_is_error = false;
+        self.status_message = format!(
+            "{} {}...",
+            self.catalog.tr("Sending test page to"),
+            printer.name
+        );
         let tx = self.tx.clone();
         let client = self.client.clone();
+        let sent_label = self.catalog.tr("Test page sent").to_string();
+        let failed_label = self.catalog.tr("Test page failed").to_string();
         std::thread::spawn(move || {
+            let color_mode = printer
+                .capabilities
+                .as_ref()
+                .map(|c| {
+                    if c.color_modes.contains(&ColorMode::Color) {
+                        ColorMode::Color
+                    } else {
+                        ColorMode::Monochrome
+                    }
+                })
+                .unwrap_or(ColorMode::Color);
+            let dpi = choose_default_dpi(&printer).clamp(72, 600) as u32;
+            let width_px = 300u32;
+            let height_px = 200u32;
             let hdr = RasterPageHeader {
-                width_px: 300,
-                height_px: 200,
-                dpi: 150,
-                color_mode: ColorMode::Color,
+                width_px,
+                height_px,
+                dpi,
+                color_mode,
                 duplex: DuplexMode::OneSided,
             };
-            // Clean white page with RenkuOS accent header bar
-            let mut pixels = vec![0xFFu8; (300 * 200 * 3) as usize];
-            for y in 20..52 {
-                for x in 24..276 {
-                    let idx = ((y * 300 + x) * 3) as usize;
-                    pixels[idx] = 0x33;
-                    pixels[idx + 1] = 0x66;
-                    pixels[idx + 2] = 0x98;
+            let pixels = match color_mode {
+                ColorMode::Color => {
+                    let mut p = vec![0xFFu8; (width_px * height_px * 3) as usize];
+                    for y in 20..52 {
+                        for x in 24..276 {
+                            let idx = ((y * width_px + x) * 3) as usize;
+                            p[idx] = 0x33;
+                            p[idx + 1] = 0x66;
+                            p[idx + 2] = 0x98;
+                        }
+                    }
+                    p
                 }
-            }
+                ColorMode::Monochrome => {
+                    let mut p = vec![0xFFu8; (width_px * height_px) as usize];
+                    for y in 20..52 {
+                        for x in 24..276 {
+                            p[(y * width_px + x) as usize] = 0x40;
+                        }
+                    }
+                    p
+                }
+            };
             let ticket = SubmitTicket {
                 job_name: "RenkuOS AirPrint Test Page".into(),
                 user_name: std::env::var("USER").unwrap_or_else(|_| "user".into()),
                 copies: 1,
-                color_mode: ColorMode::Color,
+                color_mode,
                 duplex: DuplexMode::OneSided,
                 media_name: printer
                     .capabilities
                     .as_ref()
                     .and_then(|c| c.default_media.clone()),
-                dpi: 150,
+                dpi,
                 preferred_format: None,
             };
             match client.submit_raster_job(printer.target, ticket, &[(hdr, &pixels)]) {
                 Ok(job) => {
                     let _ = tx.send(BgEvent::StatusNote(format!(
-                        "Test page sent (#{})",
+                        "{sent_label} (#{})",
                         job.remote_job_id.unwrap_or(job.local_id as i32)
                     )));
                     if let Ok(jobs) = client.list_jobs() {
@@ -408,72 +613,143 @@ impl AirPrintView {
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(BgEvent::StatusNote(format!("Test page failed: {e}")));
+                    let _ = tx.send(BgEvent::StatusError(format!("{failed_label}: {e}")));
                 }
             }
         });
         cx.notify();
     }
 
-    fn remove_saved(&mut self, id: String, cx: &mut Context<Self>) {
-        let _ = self.client.remove_printer(&id);
-        self.saved.retain(|p| p.id != id);
-        self.status_message = self.catalog.tr("Printer removed").to_string();
+    fn remove_saved(&mut self, printer: SavedPrinter, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let err_prefix = self.catalog.tr("Could not remove printer").to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = client.remove_printer(&printer.id) {
+                let _ = tx.send(BgEvent::StatusError(format!("{err_prefix}: {e}")));
+                return;
+            }
+            let warning = unregister_haiku_printer_folder(&haiku_printers_dir(), &printer.name)
+                .err()
+                .map(|e| format!("{err_prefix}: {e}"));
+            let _ = tx.send(BgEvent::PrinterRemoved {
+                id: printer.id,
+                warning,
+            });
+        });
         cx.notify();
+    }
+
+    fn cancel_print_job(&mut self, local_id: u64, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let err_prefix = self.catalog.tr("Could not cancel job").to_string();
+        std::thread::spawn(move || match client.cancel_job(local_id, &user) {
+            Ok(()) => {
+                let _ = tx.send(BgEvent::JobCanceled { local_id });
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::StatusError(format!("{err_prefix}: {e}")));
+            }
+        });
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "escape" if self.pending_tls.is_some() => {
+                self.pending_tls = None;
+                self.status_is_error = false;
+                self.status_message = self.catalog.tr("Ready").to_string();
+                cx.notify();
+            }
+            "f5" => {
+                self.trigger_refresh(cx);
+            }
+            "r" if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform => {
+                self.trigger_refresh(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn localized_job_state(&self, state: &str) -> (&str, bool) {
+        match state {
+            "completed" => (self.catalog.tr("Completed"), true),
+            "processing" => (self.catalog.tr("Printing"), false),
+            "pending" | "submitted" => (self.catalog.tr("Waiting"), false),
+            "canceled" => (self.catalog.tr("Canceled"), false),
+            "aborted" | "failed" => (self.catalog.tr("Failed"), false),
+            _ => (self.catalog.tr("Waiting"), false),
+        }
+    }
+
+    fn localized_marker_name<'a>(&'a self, name: &'a str) -> &'a str {
+        match name.to_ascii_lowercase().as_str() {
+            "black" => self.catalog.tr("Black"),
+            "cyan" => self.catalog.tr("Cyan"),
+            "magenta" => self.catalog.tr("Magenta"),
+            "yellow" => self.catalog.tr("Yellow"),
+            _ => name,
+        }
     }
 }
 
 impl Render for AirPrintView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let is_dark = ((theme.panel_bg >> 16) & 0xff) < 128;
-        let card_bg = if is_dark { 0x353941 } else { theme.doc_bg };
-        let muted_text = if is_dark { 0xB8C0CC } else { 0x5C6470 };
-        let accent = theme.control_highlight;
-
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+        let p = self.palette();
         let tab_printers_active = self.active_tab == AirPrintTab::Printers;
         let tab_queue_active = self.active_tab == AirPrintTab::Queue;
 
         let mut root = div()
+            .id("airprint-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .bg(rgb(theme.panel_bg))
-            .text_color(rgb(theme.panel_text))
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
             .flex()
             .flex_col()
-            .p(px(14.0))
-            .gap(px(10.0));
+            .p(px(16.0))
+            .gap(px(12.0));
 
-        // Top bar: segmented tabs + Refresh button
+        // Top toolbar: segmented tabs + Refresh action
         root = root.child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(6.0))
                         .child(
                             div()
                                 .id("tab-printers")
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
                                 .border_1()
                                 .border_color(rgb(if tab_printers_active {
-                                    accent
+                                    p.accent
                                 } else {
-                                    theme.control_border
+                                    p.border
                                 }))
                                 .bg(rgb(if tab_printers_active {
-                                    accent
+                                    p.accent
                                 } else {
-                                    theme.control_bg
+                                    p.control
                                 }))
                                 .text_color(rgb(if tab_printers_active {
                                     0xFFFFFF
                                 } else {
-                                    theme.control_text
+                                    p.text
                                 }))
                                 .text_sm()
                                 .cursor_pointer()
@@ -489,24 +765,24 @@ impl Render for AirPrintView {
                         .child(
                             div()
                                 .id("tab-queue")
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
                                 .border_1()
                                 .border_color(rgb(if tab_queue_active {
-                                    accent
+                                    p.accent
                                 } else {
-                                    theme.control_border
+                                    p.border
                                 }))
                                 .bg(rgb(if tab_queue_active {
-                                    accent
+                                    p.accent
                                 } else {
-                                    theme.control_bg
+                                    p.control
                                 }))
                                 .text_color(rgb(if tab_queue_active {
                                     0xFFFFFF
                                 } else {
-                                    theme.control_text
+                                    p.text
                                 }))
                                 .text_sm()
                                 .cursor_pointer()
@@ -527,13 +803,14 @@ impl Render for AirPrintView {
                 .child(
                     div()
                         .id("btn-refresh")
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(4.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
                         .border_1()
-                        .border_color(rgb(theme.control_border))
-                        .bg(rgb(theme.control_bg))
-                        .text_color(rgb(theme.control_text))
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.control))
+                        .hover(|s| s.bg(rgb(p.control_hover)))
+                        .text_color(rgb(p.text))
                         .text_sm()
                         .cursor_pointer()
                         .on_mouse_down(
@@ -550,44 +827,67 @@ impl Render for AirPrintView {
                 ),
         );
 
-        root = root.child(renku_separator(&theme));
+        root = root.child(div().w_full().h(px(1.0)).bg(rgb(p.border)));
 
-        // Optional TOFU TLS certificate approval banner
+        // Optional TOFU TLS certificate verification banner (full 256-bit SHA-256 on two lines)
         if let Some(pending) = &self.pending_tls {
-            let fp_preview = format_fingerprint_preview(&pending.fingerprint);
+            let (fp_line1, fp_line2) = format_fingerprint_lines(&pending.fingerprint);
             let pname = pending.printer.name.clone();
             root = root.child(
                 div()
-                    .p(px(10.0))
+                    .p(px(12.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(accent))
-                    .bg(rgb(card_bg))
+                    .border_color(rgb(p.warn_border))
+                    .bg(rgb(p.warn_bg))
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Trust certificate for {pname}?")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(muted_text))
-                            .child(format!("SHA-256: {fp_preview}")),
-                    )
+                    .child(div().text_sm().child(format!(
+                        "{} {}",
+                        self.catalog.tr("Trust printer certificate:"),
+                        pname
+                    )))
                     .child(
                         div()
                             .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(self.catalog.tr("Certificate fingerprint").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(p.track_bg))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_xs().text_color(rgb(p.text)).child(fp_line1))
+                                    .children((!fp_line2.is_empty()).then(|| {
+                                        div().text_xs().text_color(rgb(p.text)).child(fp_line2)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
                                     .id("btn-trust-tls")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(accent))
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(p.accent))
+                                    .hover(|s| s.bg(rgb(p.accent_hover)))
                                     .text_color(rgb(0xFFFFFF))
                                     .text_xs()
                                     .cursor_pointer()
@@ -602,18 +902,23 @@ impl Render for AirPrintView {
                             .child(
                                 div()
                                     .id("btn-cancel-tls")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
                                     .border_1()
-                                    .border_color(rgb(theme.control_border))
-                                    .bg(rgb(theme.control_bg))
+                                    .border_color(rgb(p.border))
+                                    .bg(rgb(p.control))
+                                    .hover(|s| s.bg(rgb(p.control_hover)))
+                                    .text_color(rgb(p.text))
                                     .text_xs()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.pending_tls = None;
+                                            this.status_is_error = false;
+                                            this.status_message =
+                                                this.catalog.tr("Ready").to_string();
                                             cx.notify();
                                         }),
                                     )
@@ -627,91 +932,96 @@ impl Render for AirPrintView {
         let mut content = div().flex_1().flex().flex_col().gap(px(10.0));
 
         if tab_printers_active {
-            // Section 1: Installed Printers
             content = content.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(muted_text))
+                    .text_color(rgb(p.muted))
                     .child(self.catalog.tr("MY PRINTERS").to_string()),
             );
 
             if self.saved.is_empty() {
+                let empty_saved_msg = if self.discovered.is_empty() {
+                    self.catalog.tr("No AirPrint printers added yet.")
+                } else {
+                    self.catalog
+                        .tr("No AirPrint printers added yet. Pick one below.")
+                };
                 content = content.child(
                     div()
+                        .p(px(14.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.card))
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child(empty_saved_msg.to_string()),
+                );
+            } else {
+                for (idx, printer) in self.saved.iter().cloned().enumerate() {
+                    let p_test = printer.clone();
+                    let p_rem = printer.clone();
+                    let mut card = div()
                         .p(px(12.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(theme.control_border))
-                        .bg(rgb(card_bg))
-                        .text_sm()
-                        .text_color(rgb(muted_text))
-                        .child(
-                            self.catalog
-                                .tr("No AirPrint printers added yet. Pick one below.")
-                                .to_string(),
-                        ),
-                );
-            } else {
-                for (idx, p) in self.saved.iter().cloned().enumerate() {
-                    let p_test = p.clone();
-                    let p_rem_id = p.id.clone();
-                    let mut card = div()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(theme.control_border))
-                        .bg(rgb(card_bg))
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.card))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0));
+                        .gap(px(8.0));
 
-                    let badges = div()
+                    let title_row = div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(renku_badge(
-                            &theme,
-                            if p.target.use_tls { "IPPS" } else { "IPP" },
-                        ));
+                        .gap(px(8.0))
+                        .child(div().text_sm().child(printer.name.clone()))
+                        .children(printer.target.use_tls.then(|| {
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(p.badge_bg))
+                                .text_color(rgb(p.badge_text))
+                                .text_xs()
+                                .child(self.catalog.tr("Encrypted").to_string())
+                        }));
 
                     card = card.child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(div().text_sm().child(p.name.clone()))
-                                            .child(badges),
-                                    )
+                                    .gap(px(3.0))
+                                    .child(title_row)
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(muted_text))
-                                            .child(format!("{} • {}", p.model, p.target.ip)),
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{} • {}", printer.model, printer.target.ip)),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap(px(6.0))
                                     .child(
                                         div()
                                             .id(("btn-test", idx))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
                                             .border_1()
-                                            .border_color(rgb(theme.control_border))
-                                            .bg(rgb(theme.control_bg))
+                                            .border_color(rgb(p.border))
+                                            .bg(rgb(p.control))
+                                            .hover(|s| s.bg(rgb(p.control_hover)))
+                                            .text_color(rgb(p.text))
                                             .text_xs()
                                             .cursor_pointer()
                                             .on_mouse_down(
@@ -725,18 +1035,20 @@ impl Render for AirPrintView {
                                     .child(
                                         div()
                                             .id(("btn-remove", idx))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
                                             .border_1()
-                                            .border_color(rgb(theme.control_border))
-                                            .bg(rgb(theme.control_bg))
+                                            .border_color(rgb(p.border))
+                                            .bg(rgb(p.control))
+                                            .hover(|s| s.bg(rgb(p.control_hover)))
+                                            .text_color(rgb(p.text))
                                             .text_xs()
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.remove_saved(p_rem_id.clone(), cx);
+                                                    this.remove_saved(p_rem.clone(), cx);
                                                 }),
                                             )
                                             .child(self.catalog.tr("Remove").to_string()),
@@ -744,33 +1056,40 @@ impl Render for AirPrintView {
                             ),
                     );
 
-                    // Marker / ink level pills if reported by printer
-                    if let Some(caps) = &p.capabilities
+                    // Ink / toner supply bars when reported by the printer
+                    if let Some(caps) = &printer.capabilities
                         && !caps.markers.is_empty()
                     {
-                        let mut bar_row = div().flex().gap(px(8.0));
+                        let mut bar_row = div().flex().flex_wrap().gap(px(10.0));
                         for m in caps.markers.iter().take(4) {
                             let pct = m.level.clamp(0, 100);
                             let fill_color = match m.name.to_ascii_lowercase().as_str() {
                                 s if s.contains("cyan") => 0x00A4E4,
                                 s if s.contains("magenta") => 0xD81B60,
                                 s if s.contains("yellow") => 0xE6B800,
-                                _ => 0x333A45,
+                                _ => {
+                                    if self.theme.is_dark() {
+                                        0x9AA3B2
+                                    } else {
+                                        0x333A45
+                                    }
+                                }
                             };
+                            let label = self.localized_marker_name(&m.name);
                             bar_row = bar_row.child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(5.0))
                                     .child(
                                         div()
-                                            .w(px(36.0))
+                                            .w(px(34.0))
                                             .h(px(6.0))
                                             .rounded(px(3.0))
-                                            .bg(rgb(tint_color(theme.panel_bg, B_DARKEN_1_TINT)))
+                                            .bg(rgb(p.track_bg))
                                             .child(
                                                 div()
-                                                    .w(px(36.0 * (pct as f32) / 100.0))
+                                                    .w(px(34.0 * (pct as f32) / 100.0))
                                                     .h(px(6.0))
                                                     .rounded(px(3.0))
                                                     .bg(rgb(fill_color)),
@@ -779,8 +1098,8 @@ impl Render for AirPrintView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(muted_text))
-                                            .child(format!("{} {pct}%", m.name)),
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{label} {pct}%")),
                                     ),
                             );
                         }
@@ -796,25 +1115,72 @@ impl Render for AirPrintView {
                 div()
                     .pt(px(4.0))
                     .text_xs()
-                    .text_color(rgb(muted_text))
+                    .text_color(rgb(p.muted))
                     .child(self.catalog.tr("NEARBY AIRPRINT PRINTERS").to_string()),
             );
 
             if self.discovered.is_empty() {
+                let scanning = self.scanning;
                 content = content.child(
                     div()
-                        .p(px(12.0))
+                        .p(px(14.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(theme.control_border))
-                        .bg(rgb(card_bg))
-                        .text_sm()
-                        .text_color(rgb(muted_text))
-                        .child(if self.scanning {
-                            self.catalog.tr("Looking for AirPrint printers on your network...").to_string()
-                        } else {
-                            self.catalog.tr("No new printers found on the local network.").to_string()
-                        }),
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.card))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(p.text))
+                                        .child(if scanning {
+                                            self.catalog
+                                                .tr("Looking for AirPrint printers on your network...")
+                                                .to_string()
+                                        } else {
+                                            self.catalog
+                                                .tr("No new printers found on the local network.")
+                                                .to_string()
+                                        }),
+                                )
+                                .children((!scanning).then(|| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child(
+                                            self.catalog
+                                                .tr("Make sure your printer is powered on and on the same Wi-Fi network.")
+                                                .to_string(),
+                                        )
+                                })),
+                        )
+                        .children((!scanning).then(|| {
+                            div()
+                                .id("btn-scan-again")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(p.accent))
+                                .hover(|s| s.bg(rgb(p.accent_hover)))
+                                .text_color(rgb(0xFFFFFF))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.trigger_refresh(cx);
+                                    }),
+                                )
+                                .child(self.catalog.tr("Scan Again").to_string())
+                        })),
                 );
             } else {
                 for (idx, d) in self.discovered.iter().cloned().enumerate() {
@@ -822,48 +1188,61 @@ impl Render for AirPrintView {
                         s.target.ip == d.ip && s.target.resource_path == d.resource_path
                     });
                     let d_add = d.clone();
-                    let caps_summary = format!(
-                        "{} • {}{}",
-                        d.model,
-                        if d.color { "Color" } else { "Mono" },
-                        if d.duplex { " • Duplex" } else { "" }
-                    );
+                    let color_label = if d.color {
+                        self.catalog.tr("Color")
+                    } else {
+                        self.catalog.tr("Black & White")
+                    };
+                    let caps_summary = if d.duplex {
+                        format!(
+                            "{} • {} • {}",
+                            d.model,
+                            color_label,
+                            self.catalog.tr("Two-sided")
+                        )
+                    } else {
+                        format!("{} • {}", d.model, color_label)
+                    };
                     content = content.child(
                         div()
-                            .p(px(10.0))
+                            .p(px(12.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(theme.control_border))
-                            .bg(rgb(card_bg))
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.card))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(3.0))
                                     .child(div().text_sm().child(d.name.clone()))
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(muted_text))
+                                            .text_color(rgb(p.muted))
                                             .child(caps_summary),
                                     ),
                             )
                             .child(if already_added {
                                 div()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
                                     .text_xs()
-                                    .text_color(rgb(muted_text))
+                                    .text_color(rgb(p.muted))
                                     .child(self.catalog.tr("Added").to_string())
                                     .into_any_element()
                             } else {
                                 div()
                                     .id(("btn-add", idx))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(accent))
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(p.accent))
+                                    .hover(|s| s.bg(rgb(p.accent_hover)))
                                     .text_color(rgb(0xFFFFFF))
                                     .text_xs()
                                     .cursor_pointer()
@@ -884,51 +1263,102 @@ impl Render for AirPrintView {
             content = content.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(muted_text))
+                    .text_color(rgb(p.muted))
                     .child(self.catalog.tr("PRINT QUEUE").to_string()),
             );
 
             if self.jobs.is_empty() {
                 content = content.child(
                     div()
-                        .p(px(12.0))
+                        .p(px(14.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(theme.control_border))
-                        .bg(rgb(card_bg))
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.card))
                         .text_sm()
-                        .text_color(rgb(muted_text))
+                        .text_color(rgb(p.muted))
                         .child(self.catalog.tr("No active or recent print jobs.").to_string()),
                 );
             } else {
-                for j in &self.jobs {
+                for (idx, j) in self.jobs.iter().cloned().enumerate() {
+                    let (state_label, is_done) = self.localized_job_state(&j.state);
+                    let can_cancel = matches!(j.state.as_str(), "pending" | "processing" | "submitted")
+                        && j.remote_job_id.is_some();
+                    let pages_text = if j.pages == 1 {
+                        self.catalog.tr("1 page").to_string()
+                    } else {
+                        format!("{} {}", j.pages, self.catalog.tr("pages"))
+                    };
+                    let job_id = j.local_id;
                     content = content.child(
                         div()
-                            .p(px(10.0))
+                            .p(px(12.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(theme.control_border))
-                            .bg(rgb(card_bg))
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.card))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(3.0))
                                     .child(div().text_sm().child(j.job_name.clone()))
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(muted_text))
-                                            .child(format!(
-                                                "{} • {} page(s) • {}",
-                                                j.printer_name, j.pages, j.document_format
-                                            )),
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{} • {}", j.printer_name, pages_text)),
                                     ),
                             )
-                            .child(renku_badge(&theme, j.state.clone())),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(if is_done {
+                                                p.success_bg
+                                            } else {
+                                                p.badge_bg
+                                            }))
+                                            .text_color(rgb(if is_done {
+                                                p.success_text
+                                            } else {
+                                                p.badge_text
+                                            }))
+                                            .text_xs()
+                                            .child(state_label.to_string()),
+                                    )
+                                    .children(can_cancel.then(|| {
+                                        div()
+                                            .id(("btn-cancel-job", idx))
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(rgb(p.border))
+                                            .bg(rgb(p.control))
+                                            .hover(|s| s.bg(rgb(p.control_hover)))
+                                            .text_color(rgb(p.text))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_print_job(job_id, cx);
+                                                }),
+                                            )
+                                            .child(self.catalog.tr("Cancel").to_string())
+                                    })),
+                            ),
                     );
                 }
             }
@@ -937,12 +1367,18 @@ impl Render for AirPrintView {
         root = root.child(content);
 
         // Status footer
-        root = root.child(renku_separator(&theme)).child(
-            div()
-                .text_xs()
-                .text_color(rgb(muted_text))
-                .child(self.status_message.clone()),
-        );
+        root = root
+            .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(if self.status_is_error {
+                        p.warn_border
+                    } else {
+                        p.muted
+                    }))
+                    .child(self.status_message.clone()),
+            );
 
         root
     }

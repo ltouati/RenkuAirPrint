@@ -13,11 +13,41 @@ Test Page	AirPrint	\t	Test Page
 Remove	AirPrint	\t	Remove
 Trust & Add	AirPrint	\t	Trust & Add
 Cancel	AirPrint	\t	Cancel
+Encrypted	AirPrint	\t	Encrypted
+Color	AirPrint	\t	Color
+Black & White	AirPrint	\t	Black & White
+Two-sided	AirPrint	\t	Two-sided
+Black	AirPrint	\t	Black
+Cyan	AirPrint	\t	Cyan
+Magenta	AirPrint	\t	Magenta
+Yellow	AirPrint	\t	Yellow
+Completed	AirPrint	\t	Completed
+Printing	AirPrint	\t	Printing
+Waiting	AirPrint	\t	Waiting
+Canceled	AirPrint	\t	Canceled
+Failed	AirPrint	\t	Failed
+1 page	AirPrint	\t	1 page
+pages	AirPrint	\t	pages
+Trust printer certificate:	AirPrint	\t	Trust printer certificate:
+Certificate fingerprint	AirPrint	\t	Certificate fingerprint
+Scan Again	AirPrint	\t	Scan Again
+No AirPrint printers added yet.	AirPrint	\t	No AirPrint printers added yet.
+Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint	\t	Make sure your printer is powered on and on the same Wi-Fi network.
 Printer removed	AirPrint	\t	Printer removed
+Print job canceled	AirPrint	\t	Print job canceled
+Saving printer...	AirPrint	\t	Saving printer...
+Connecting to	AirPrint	\t	Connecting to
+Sending test page to	AirPrint	\t	Sending test page to
+Test page sent	AirPrint	\t	Test page sent
+Test page failed	AirPrint	\t	Test page failed
+Could not connect to printer	AirPrint	\t	Could not connect to printer
+Could not save printer	AirPrint	\t	Could not save printer
+Could not remove printer	AirPrint	\t	Could not remove printer
+Could not cancel job	AirPrint	\t	Could not cancel job
 Scanning local network...	AirPrint	\t	Scanning local network...
 No nearby printers found	AirPrint	\t	No nearby printers found
 nearby printer(s)	AirPrint	\t	nearby printer(s)
-Approve printer certificate to finish setup	AirPrint	\t	Approve printer certificate to finish setup
+Verify the printer certificate to finish setup	AirPrint	\t	Verify the printer certificate to finish setup
 No AirPrint printers added yet. Pick one below.	AirPrint	\t	No AirPrint printers added yet. Pick one below.
 Looking for AirPrint printers on your network...	AirPrint	\t	Looking for AirPrint printers on your network...
 No new printers found on the local network.	AirPrint	\t	No new printers found on the local network.

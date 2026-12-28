@@ -16,13 +16,19 @@
 #include <Picture.h>
 #include <PrintJob.h>
 #include <Rect.h>
+#include <Region.h>
 #include <String.h>
 #include <View.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <pwd.h>
+#include <string>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <vector>
@@ -41,25 +47,50 @@ static const char* kAttrAirPrintDuplex = "be:airprint_duplex";
 static const char* kAttrAirPrintDpi = "be:airprint_dpi";
 static const char* kAttrAirPrintMedia = "be:airprint_media";
 
+static constexpr int32 kMaxPicturesPerPage = 65536;
+
+static std::string
+DefaultDaemonSocketPath()
+{
+	const char* envSock = std::getenv("RENKU_AIRPRINTD_SOCKET");
+	if (envSock != nullptr && envSock[0] != '\0')
+		return envSock;
+	const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+	if (xdg != nullptr && xdg[0] != '\0')
+		return std::string(xdg) + "/renku/renku-airprintd.sock";
+	const char* home = std::getenv("HOME");
+	if (home != nullptr && home[0] != '\0')
+		return std::string(home) + "/config/var/run/renku/renku-airprintd.sock";
+	return "/boot/home/config/var/run/renku/renku-airprintd.sock";
+}
+
 static int
 ConnectAirPrintDaemon()
 {
-	const char* sockPath = std::getenv("RENKU_AIRPRINTD_SOCKET");
-	if (sockPath == nullptr || sockPath[0] == '\0')
-		sockPath = "/tmp/renku-airprintd.sock";
+	std::string sockPath = DefaultDaemonSocketPath();
 
+#ifdef SOCK_CLOEXEC
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
 	if (fd < 0)
 		return -1;
+
+	struct timeval tv;
+	tv.tv_sec = 60;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	struct sockaddr_un addr;
 	std::memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
-	if (std::strlen(sockPath) >= sizeof(addr.sun_path)) {
+	if (sockPath.size() >= sizeof(addr.sun_path)) {
 		close(fd);
 		return -1;
 	}
-	std::strcpy(addr.sun_path, sockPath);
+	std::memcpy(addr.sun_path, sockPath.c_str(), sockPath.size() + 1);
 
 	if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
 		close(fd);
@@ -83,18 +114,42 @@ ReadTargetFromPrinterNode(BNode* spoolDir, TargetSpec& out, bool& outColor,
 
 	if (spoolDir->ReadAttrString(kAttrAirPrintIp, &ip) != B_OK || ip.IsEmpty())
 		return false;
-	spoolDir->ReadAttr(kAttrAirPrintPort, B_INT32_TYPE, 0, &port, sizeof(port));
+
+	int32 readPort = 631;
+	if (spoolDir->ReadAttr(kAttrAirPrintPort, B_INT32_TYPE, 0, &readPort, sizeof(readPort))
+			== static_cast<ssize_t>(sizeof(readPort))) {
+		port = readPort;
+	}
+
 	spoolDir->ReadAttrString(kAttrAirPrintHost, &host);
 	if (host.IsEmpty())
 		host = ip;
 	if (spoolDir->ReadAttrString(kAttrAirPrintPath, &path) != B_OK || path.IsEmpty())
 		path = "/ipp/print";
-	spoolDir->ReadAttr(kAttrAirPrintTls, B_BOOL_TYPE, 0, &tls, sizeof(tls));
+
+	bool readTls = false;
+	if (spoolDir->ReadAttr(kAttrAirPrintTls, B_BOOL_TYPE, 0, &readTls, sizeof(readTls))
+			== static_cast<ssize_t>(sizeof(readTls))) {
+		tls = readTls;
+	}
+
 	spoolDir->ReadAttrString(kAttrAirPrintInstance, &instance);
 	spoolDir->ReadAttrString(kAttrAirPrintUuid, &uuid);
-	spoolDir->ReadAttr(kAttrAirPrintColor, B_BOOL_TYPE, 0, &color, sizeof(color));
+
+	bool readColor = true;
+	if (spoolDir->ReadAttr(kAttrAirPrintColor, B_BOOL_TYPE, 0, &readColor, sizeof(readColor))
+			== static_cast<ssize_t>(sizeof(readColor))) {
+		color = readColor;
+	}
+
 	spoolDir->ReadAttrString(kAttrAirPrintDuplex, &duplex);
-	spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &dpi, sizeof(dpi));
+
+	int32 readDpi = 300;
+	if (spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &readDpi, sizeof(readDpi))
+			== static_cast<ssize_t>(sizeof(readDpi))) {
+		dpi = readDpi;
+	}
+
 	spoolDir->ReadAttrString(kAttrAirPrintMedia, &media);
 
 	out.ip = ip.String();
@@ -132,8 +187,13 @@ default_settings(BNode* spoolDir)
 {
 	// Standard A4 default (595 x 842 pt) with 12 pt printable margins at 300 DPI
 	int32 dpi = 300;
-	if (spoolDir != nullptr)
-		spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &dpi, sizeof(dpi));
+	if (spoolDir != nullptr) {
+		int32 attrDpi = 300;
+		if (spoolDir->ReadAttr(kAttrAirPrintDpi, B_INT32_TYPE, 0, &attrDpi, sizeof(attrDpi))
+				== static_cast<ssize_t>(sizeof(attrDpi))) {
+			dpi = attrDpi;
+		}
+	}
 	if (dpi < 72 || dpi > 2400)
 		dpi = 300;
 
@@ -165,11 +225,21 @@ config_page(BNode* spoolDir, BMessage* msg)
 extern "C" _EXPORT BMessage*
 config_job(BNode* spoolDir, BMessage* msg)
 {
-	return config_page(spoolDir, msg);
+	BMessage* copy = config_page(spoolDir, msg);
+	// Haiku BPrintJob::_HandlePrintSetup() requires first_page and last_page
+	// to succeed; otherwise ConfigJob() returns B_ERROR.
+	if (!copy->HasInt32("first_page"))
+		copy->AddInt32("first_page", 1);
+	if (!copy->HasInt32("last_page"))
+		copy->AddInt32("last_page", std::numeric_limits<int32>::max());
+	if (!copy->HasInt32("copies"))
+		copy->AddInt32("copies", 1);
+	return copy;
 }
 
 struct SpoolPageInfo {
 	off_t firstPictureOffset;
+	off_t nextPageOffset;
 	int32 pictureCount;
 };
 
@@ -187,7 +257,7 @@ IndexSpoolFile(BFile* spoolFile, BMessage& outSettings, std::vector<SpoolPageInf
 		return false;
 
 	off_t fileSize = 0;
-	if (spoolFile->GetSize(&fileSize) != B_OK)
+	if (spoolFile->GetSize(&fileSize) != B_OK || fileSize <= 0)
 		return false;
 
 	outPages.clear();
@@ -198,22 +268,36 @@ IndexSpoolFile(BFile* spoolFile, BMessage& outSettings, std::vector<SpoolPageInf
 		off_t nextPage = 0;
 		if (spoolFile->Read(&pictureCount, sizeof(pictureCount)) != sizeof(pictureCount)
 			|| spoolFile->Read(&nextPage, sizeof(nextPage)) != sizeof(nextPage)
-			|| pictureCount < 0 || nextPage <= pageStart || nextPage > fileSize) {
+			|| pictureCount < 0 || pictureCount > kMaxPicturesPerPage) {
 			return false;
 		}
 		// Skip _page_header_ reserved padding (10 * int32)
-		off_t firstPic = pageStart + static_cast<off_t>(sizeof(int32) + sizeof(off_t) + sizeof(int32) * 10);
+		off_t firstPic = pageStart
+			+ static_cast<off_t>(sizeof(int32) + sizeof(off_t) + sizeof(int32) * 10);
 		if (firstPic > fileSize)
 			return false;
-		outPages.push_back(SpoolPageInfo{firstPic, pictureCount});
-		if (spoolFile->Seek(nextPage, SEEK_SET) != nextPage)
-			return false;
+
+		const bool isLastPage = (i + 1 == header.page_count);
+		// Haiku BPrintJob::_EndLastPage() writes next_page == 0 on the final page.
+		if (nextPage == 0) {
+			if (!isLastPage)
+				return false;
+		} else {
+			if (nextPage < firstPic || nextPage > fileSize)
+				return false;
+		}
+
+		outPages.push_back(SpoolPageInfo{firstPic, nextPage > 0 ? nextPage : fileSize, pictureCount});
+		if (!isLastPage) {
+			if (spoolFile->Seek(nextPage, SEEK_SET) != nextPage)
+				return false;
+		}
 	}
 	return !outPages.empty();
 }
 
-extern "C" _EXPORT BMessage*
-take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
+static BMessage*
+TakeJobImpl(BFile* spoolFile, BNode* spoolDir)
 {
 	BMessage* result = new BMessage('baad');
 	if (spoolFile == nullptr || spoolDir == nullptr)
@@ -247,8 +331,25 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 
 	BRect paperRect(0, 0, 595, 842);
 	jobSettings.FindRect("paper_rect", &paperRect);
-	if (!paperRect.IsValid() || paperRect.Width() <= 0 || paperRect.Height() <= 0)
+	if (!paperRect.IsValid()
+		|| !std::isfinite(paperRect.left) || !std::isfinite(paperRect.top)
+		|| !std::isfinite(paperRect.right) || !std::isfinite(paperRect.bottom)
+		|| paperRect.Width() <= 0.0f || paperRect.Height() <= 0.0f) {
 		paperRect.Set(0, 0, 595, 842);
+	}
+
+	const double rawW = (static_cast<double>(paperRect.Width()) * dpi + 71.0) / 72.0;
+	const double rawH = (static_cast<double>(paperRect.Height()) * dpi + 71.0) / 72.0;
+	if (!std::isfinite(rawW) || !std::isfinite(rawH)
+		|| rawW < 1.0 || rawH < 1.0
+		|| rawW > static_cast<double>(kMaxRasterWidthPx)
+		|| rawH > static_cast<double>(kMaxRasterHeightPx)) {
+		return result;
+	}
+	const uint32_t widthPx = static_cast<uint32_t>(rawW);
+	const uint32_t heightPx = static_cast<uint32_t>(rawH);
+	if (!ValidateRasterDimensions(widthPx, heightPx, color))
+		return result;
 
 	int32 totalPages = static_cast<int32>(pages.size());
 	int32 firstPage = 1;
@@ -257,12 +358,18 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 	jobSettings.FindInt32("last_page", &lastPage);
 	if (firstPage < 1)
 		firstPage = 1;
+	if (firstPage > totalPages)
+		firstPage = totalPages;
 	if (lastPage < firstPage || lastPage > totalPages)
 		lastPage = totalPages;
 	uint32_t pageCount = static_cast<uint32_t>(lastPage - firstPage + 1);
 
 	int32 copies = 1;
 	jobSettings.FindInt32("copies", &copies);
+	if (copies < 1)
+		copies = 1;
+	if (copies > 999)
+		copies = 999;
 
 	BString jobDesc("RenkuOS Document");
 	spoolFile->ReadAttrString("_spool/Description", &jobDesc);
@@ -288,21 +395,14 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 	std::string submitJson = BuildSubmitJobRequestJson(target, ticket, pageCount);
 	std::string reply;
 	if (!WriteIpcFrame(fd, submitJson) || !ReadIpcFrame(fd, reply)
-		|| reply.find("\"ready_for_pages\"") == std::string::npos) {
+		|| reply.find("\"status\":\"ready_for_pages\"") == std::string::npos) {
 		close(fd);
 		return result;
 	}
 
-	uint32_t widthPx = static_cast<uint32_t>((paperRect.Width() * dpi + 71.0f) / 72.0f);
-	uint32_t heightPx = static_cast<uint32_t>((paperRect.Height() * dpi + 71.0f) / 72.0f);
-	if (widthPx == 0)
-		widthPx = 2480;
-	if (heightPx == 0)
-		heightPx = 3508;
-
 	BRect bmpRect(0, 0, static_cast<float>(widthPx - 1), static_cast<float>(heightPx - 1));
 	BBitmap bitmap(bmpRect, B_RGB32, true);
-	if (bitmap.InitCheck() != B_OK) {
+	if (bitmap.InitCheck() != B_OK || bitmap.BytesPerRow() <= 0 || bitmap.BitsLength() <= 0) {
 		close(fd);
 		return result;
 	}
@@ -320,23 +420,35 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 			break;
 		}
 		if (bitmap.Lock()) {
+			view->ConstrainClippingRegion(nullptr);
 			view->SetHighColor(255, 255, 255, 255);
 			view->FillRect(bmpRect);
 			view->SetScale(scale);
 
 			for (int32 picIdx = 0; picIdx < page.pictureCount; ++picIdx) {
+				if (spoolFile->Position() >= page.nextPageOffset) {
+					ok = false;
+					break;
+				}
 				BPoint where;
 				BRect clip;
 				BPicture pic;
 				if (spoolFile->Read(&where, sizeof(where)) != sizeof(where)
 					|| spoolFile->Read(&clip, sizeof(clip)) != sizeof(clip)
-					|| pic.Unflatten(spoolFile) != B_OK) {
+					|| pic.Unflatten(spoolFile) != B_OK
+					|| spoolFile->Position() > page.nextPageOffset) {
 					ok = false;
 					break;
 				}
+				if (clip.IsValid() && clip.Width() > 0.0f && clip.Height() > 0.0f) {
+					BRegion region(clip);
+					view->ConstrainClippingRegion(&region);
+				} else {
+					view->ConstrainClippingRegion(nullptr);
+				}
 				view->DrawPicture(&pic, where);
 			}
-
+			view->ConstrainClippingRegion(nullptr);
 			view->Sync();
 			bitmap.Unlock();
 		} else {
@@ -346,11 +458,13 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 		if (!ok)
 			break;
 
+		const size_t stride = static_cast<size_t>(bitmap.BytesPerRow());
+		const size_t totalBytes = static_cast<size_t>(bitmap.BitsLength());
 		bool converted = color
 			? ConvertBgraToRgb24(static_cast<const uint8_t*>(bitmap.Bits()),
-				static_cast<size_t>(bitmap.BytesPerRow()), widthPx, heightPx, rasterBuf)
+				stride, totalBytes, widthPx, heightPx, rasterBuf)
 			: ConvertBgraToGray8(static_cast<const uint8_t*>(bitmap.Bits()),
-				static_cast<size_t>(bitmap.BytesPerRow()), widthPx, heightPx, rasterBuf);
+				stride, totalBytes, widthPx, heightPx, rasterBuf);
 		if (!converted) {
 			ok = false;
 			break;
@@ -365,10 +479,20 @@ take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
 	}
 
 	if (ok && ReadIpcFrame(fd, reply)
-		&& reply.find("\"job_submitted\"") != std::string::npos) {
+		&& reply.find("\"status\":\"job_submitted\"") != std::string::npos) {
 		result->what = 'okok';
 	}
 
 	close(fd);
 	return result;
+}
+
+extern "C" _EXPORT BMessage*
+take_job(BFile* spoolFile, BNode* spoolDir, BMessage*)
+{
+	try {
+		return TakeJobImpl(spoolFile, spoolDir);
+	} catch (...) {
+		return new BMessage('baad');
+	}
 }

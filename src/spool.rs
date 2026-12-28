@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use renku_airprintd::ipc::SavedPrinter;
-use renku_ipp::model::ColorMode;
+use renku_ipp::model::{ColorMode, DuplexMode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,7 +25,7 @@ pub fn slugify_printer_id(raw: &str) -> String {
             break;
         }
     }
-    let trimmed = out.trim_end_matches('-');
+    let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
         "airprint-printer".to_string()
     } else {
@@ -34,13 +34,15 @@ pub fn slugify_printer_id(raw: &str) -> String {
 }
 
 /// Sanitizes a printer folder name for `B_USER_PRINTERS_DIRECTORY`.
+/// Strips path separators, control characters, leading dots, and leading dashes
+/// so names can never be misinterpreted as traversal or CLI option flags.
 pub fn sanitize_spool_folder_name(raw: &str) -> String {
     let clean: String = raw
         .chars()
         .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != ':')
         .take(64)
         .collect();
-    let trimmed = clean.trim().trim_start_matches('.');
+    let trimmed = clean.trim().trim_start_matches(['.', '-']).trim();
     if trimmed.is_empty() {
         "AirPrint Printer".to_string()
     } else {
@@ -48,45 +50,123 @@ pub fn sanitize_spool_folder_name(raw: &str) -> String {
     }
 }
 
-/// Formats a 64-hex SHA-256 fingerprint as grouped colon pairs (`AA:BB:CC:...`)
-/// for clean visual verification in TOFU prompts.
-pub fn format_fingerprint_preview(sha256_hex: &str) -> String {
+/// Strips control/bidi characters from attribute values written to BFS xattrs.
+pub fn sanitize_attr_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(256)
+        .collect()
+}
+
+/// Formats a full 64-hex SHA-256 fingerprint into two 16-byte grouped lines
+/// (`AA:BB:...:00` / `11:22:...:FF`) so users can verify all 256 bits in TOFU dialogs.
+pub fn format_fingerprint_lines(sha256_hex: &str) -> (String, String) {
     let upper: String = sha256_hex
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
-        .take(16)
+        .take(64)
         .map(|c| c.to_ascii_uppercase())
         .collect();
     let bytes = upper.as_bytes();
-    let mut parts = Vec::new();
+    let mut pairs = Vec::with_capacity(32);
     for chunk in bytes.chunks(2) {
         if let Ok(s) = std::str::from_utf8(chunk) {
-            parts.push(s);
+            pairs.push(s);
         }
     }
-    if parts.is_empty() {
-        "Unknown".into()
-    } else {
-        format!("{}...", parts.join(":"))
+    if pairs.is_empty() {
+        return ("Unknown".into(), String::new());
     }
+    let split = pairs.len().min(16);
+    let line1 = pairs[..split].join(":");
+    let line2 = pairs[split..].join(":");
+    (line1, line2)
 }
 
 /// Default Haiku/RenkuOS `B_USER_PRINTERS_DIRECTORY`.
 pub fn haiku_printers_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
         return PathBuf::from(home).join("config/settings/printers");
     }
     PathBuf::from("/boot/home/config/settings/printers")
 }
 
+/// Builds a safe `/bin/addattr` argument list with `-P` (never follow symlinks)
+/// and `--` before positional operands so values starting with `-` (e.g., `-f`)
+/// can never be parsed by `getopt_long` as CLI flags.
+pub fn build_addattr_args<'a>(
+    attr_type: &'a str,
+    attr_name: &'a str,
+    attr_val: &'a str,
+    target_path: &'a str,
+) -> [&'a str; 7] {
+    [
+        "-P",
+        "-t",
+        attr_type,
+        "--",
+        attr_name,
+        attr_val,
+        target_path,
+    ]
+}
+
+fn run_addattr(
+    addattr: &Path,
+    attr_type: &str,
+    attr_name: &str,
+    attr_val: &str,
+    dir_str: &str,
+) -> Result<(), String> {
+    let args = build_addattr_args(attr_type, attr_name, attr_val, dir_str);
+    let status = Command::new(addattr)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed spawning addattr for {attr_name}: {e}"))?;
+    if !status.success() {
+        return Err(format!("addattr failed for {attr_name} (status {status})"));
+    }
+    Ok(())
+}
+
+/// Chooses the best default DPI from printer capabilities (preferring 300 DPI when available).
+pub fn choose_default_dpi(printer: &SavedPrinter) -> i32 {
+    let Some(caps) = &printer.capabilities else {
+        return 300;
+    };
+    if caps.resolutions.iter().any(|r| r.x_dpi == 300) {
+        return 300;
+    }
+    caps.resolutions
+        .iter()
+        .map(|r| r.x_dpi)
+        .filter(|&d| (72..=2400).contains(&d))
+        .min_by_key(|&d| (d - 300).abs())
+        .unwrap_or(300)
+}
+
 /// Registers a saved AirPrint printer as a native RenkuOS printer spool directory
-/// (watched live by `print_server`) using `addattr` on Haiku.
+/// (watched live by `print_server`) using `/bin/addattr` on Haiku.
 pub fn register_haiku_printer_folder(
     printers_root: &Path,
     printer: &SavedPrinter,
 ) -> Result<PathBuf, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(printers_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to register printer in symlinked printers root".into());
+    }
     let folder_name = sanitize_spool_folder_name(&printer.name);
     let dir = printers_root.join(&folder_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to write printer attributes to a symlink".into());
+    }
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("failed creating printer spool directory: {e}"))?;
 
@@ -95,87 +175,106 @@ pub fn register_haiku_printer_folder(
         .as_ref()
         .map(|c| c.color_modes.contains(&ColorMode::Color))
         .unwrap_or(true);
-    let dpi = printer
+    let duplex_str = match printer
         .capabilities
         .as_ref()
-        .and_then(|c| c.resolutions.first().map(|r| r.x_dpi))
-        .unwrap_or(300);
-    let media = printer
-        .capabilities
-        .as_ref()
-        .and_then(|c| c.default_media.clone())
-        .unwrap_or_else(|| "iso_a4_210x297mm".into());
+        .map(|c| c.default_duplex)
+        .unwrap_or(DuplexMode::OneSided)
+    {
+        DuplexMode::OneSided => "one_sided",
+        DuplexMode::TwoSidedLongEdge => "two_sided_long_edge",
+        DuplexMode::TwoSidedShortEdge => "two_sided_short_edge",
+    };
+    let dpi = choose_default_dpi(printer);
+    let media = sanitize_attr_value(
+        printer
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.default_media.as_deref())
+            .unwrap_or("iso_a4_210x297mm"),
+    );
 
     let addattr = Path::new("/bin/addattr");
     if addattr.exists() {
         let dir_str = dir
             .to_str()
             .ok_or_else(|| "non-UTF8 printer folder path".to_string())?;
+        let model = sanitize_attr_value(&printer.model);
+        let ipp_uri = sanitize_attr_value(&printer.target.ipp_uri());
+        let ip_str = printer.target.ip.to_string();
+        let host = sanitize_attr_value(&printer.target.host_header);
+        let path = sanitize_attr_value(&printer.target.resource_path);
+
+        // Haiku BNodeInfo::GetType() requires B_MIME_STRING_TYPE ("mime"), not plain string!
+        run_addattr(addattr, "mime", "BEOS:TYPE", "application/x-vnd.Be.printer", dir_str)?;
+
         let str_attrs: [(&str, &str); 11] = [
-            ("BEOS:TYPE", "application/x-vnd.Be.printer"),
             ("Driver Name", "AirPrint"),
             ("Printer Name", &folder_name),
-            ("Comments", &printer.model),
-            ("transport", ""),
-            ("transport_address", &printer.target.ipp_uri()),
+            ("Comments", &model),
+            ("transport", "AirPrint"),
+            ("transport_address", &ipp_uri),
             ("connection", "Network"),
-            ("be:airprint_ip", &printer.target.ip.to_string()),
-            ("be:airprint_host", &printer.target.host_header),
-            ("be:airprint_path", &printer.target.resource_path),
+            ("be:airprint_ip", &ip_str),
+            ("be:airprint_host", &host),
+            ("be:airprint_path", &path),
             ("be:airprint_media", &media),
+            ("be:airprint_duplex", duplex_str),
         ];
         for (k, v) in str_attrs {
-            let _ = Command::new(addattr)
-                .args(["-t", "string", k, v, dir_str])
-                .status();
+            run_addattr(addattr, "string", k, v, dir_str)?;
         }
         if let Some(inst) = &printer.target.instance_name {
-            let _ = Command::new(addattr)
-                .args(["-t", "string", "be:airprint_instance", inst, dir_str])
-                .status();
+            let clean_inst = sanitize_attr_value(inst);
+            run_addattr(addattr, "string", "be:airprint_instance", &clean_inst, dir_str)?;
         }
         if let Some(uuid) = &printer.target.uuid {
-            let _ = Command::new(addattr)
-                .args(["-t", "string", "be:airprint_uuid", uuid, dir_str])
-                .status();
+            let clean_uuid = sanitize_attr_value(uuid);
+            run_addattr(addattr, "string", "be:airprint_uuid", &clean_uuid, dir_str)?;
         }
-        let _ = Command::new(addattr)
-            .args([
-                "-t",
-                "int32",
-                "be:airprint_port",
-                &printer.target.port.to_string(),
-                dir_str,
-            ])
-            .status();
-        let _ = Command::new(addattr)
-            .args(["-t", "int32", "be:airprint_dpi", &dpi.to_string(), dir_str])
-            .status();
-        let _ = Command::new(addattr)
-            .args([
-                "-t",
-                "bool",
-                "be:airprint_tls",
-                if printer.target.use_tls { "1" } else { "0" },
-                dir_str,
-            ])
-            .status();
-        let _ = Command::new(addattr)
-            .args([
-                "-t",
-                "bool",
-                "be:airprint_color",
-                if color { "1" } else { "0" },
-                dir_str,
-            ])
-            .status();
-        // Writing state = "free" last signals print_server's FolderWatcher to register the printer
-        let _ = Command::new(addattr)
-            .args(["-t", "string", "state", "free", dir_str])
-            .status();
+        run_addattr(
+            addattr,
+            "int32",
+            "be:airprint_port",
+            &printer.target.port.to_string(),
+            dir_str,
+        )?;
+        run_addattr(addattr, "int32", "be:airprint_dpi", &dpi.to_string(), dir_str)?;
+        run_addattr(
+            addattr,
+            "bool",
+            "be:airprint_tls",
+            if printer.target.use_tls { "1" } else { "0" },
+            dir_str,
+        )?;
+        run_addattr(
+            addattr,
+            "bool",
+            "be:airprint_color",
+            if color { "1" } else { "0" },
+            dir_str,
+        )?;
+        // Writing state = "free" last signals print_server's FolderWatcher to register the printer.
+        run_addattr(addattr, "string", "state", "free", dir_str)?;
     }
 
     Ok(dir)
+}
+
+/// Removes the native RenkuOS spool directory when a user deletes an AirPrint printer.
+pub fn unregister_haiku_printer_folder(printers_root: &Path, printer_name: &str) -> Result<(), String> {
+    let folder_name = sanitize_spool_folder_name(printer_name);
+    let dir = printers_root.join(&folder_name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("refusing to remove symlinked printer folder".into())
+        }
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("failed removing printer spool directory: {e}")),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed inspecting printer spool directory: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -186,11 +285,29 @@ mod tests {
     fn slugifies_and_sanitizes_printer_names_safely() {
         assert_eq!(slugify_printer_id("HP OfficeJet Pro 9010"), "hp-officejet-pro-9010");
         assert_eq!(slugify_printer_id("../etc/passwd"), "etc-passwd");
+        assert_eq!(slugify_printer_id("-leading-dash"), "leading-dash");
         assert_eq!(slugify_printer_id("!!!"), "airprint-printer");
         assert_eq!(sanitize_spool_folder_name("..Bad/Name:1\n"), "BadName1");
-        assert_eq!(
-            format_fingerprint_preview("a1b2c3d4e5f607089999"),
-            "A1:B2:C3:D4:E5:F6:07:08..."
+        assert_eq!(sanitize_spool_folder_name("-f /etc/passwd"), "f etcpasswd");
+        let (l1, l2) = format_fingerprint_lines(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         );
+        assert_eq!(l1, "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF");
+        assert_eq!(l2, "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF");
+        let args = build_addattr_args("mime", "BEOS:TYPE", "-f", "/tmp/x");
+        assert_eq!(args[0], "-P");
+        assert_eq!(args[3], "--");
+    }
+
+    #[test]
+    fn unregister_removes_created_printer_folder() {
+        let root = std::env::temp_dir().join(format!("renku-spool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Office HP");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir.exists());
+        unregister_haiku_printer_folder(&root, "Office HP").expect("unregister");
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

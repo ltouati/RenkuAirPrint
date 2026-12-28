@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use renku_airprintd::client::AirPrintClient;
-use renku_airprintd::daemon::spawn_airprintd;
+use renku_airprintd::daemon::{spawn_airprintd, spawn_airprintd_with_options};
 use renku_airprintd::discovery::{deduplicate_printers, resolved_to_printer};
 use renku_airprintd::ipc::{PrinterTarget, RasterPageHeader, SavedPrinter, SubmitTicket};
 use renku_airprintd::store::valid_printer_id;
@@ -112,6 +112,8 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
             "image/urf,image/pwg-raster,application/pdf",
             "-k",
             "-2",
+            "-c",
+            "/bin/true",
             "-M",
             "RenkuTest",
             "-m",
@@ -124,7 +126,8 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
         .expect("spawn ippeveprinter");
     let _guard = ChildGuard(child);
 
-    let daemon = spawn_airprintd(sock_path.clone(), state_dir.clone()).expect("spawn airprintd");
+    let daemon = spawn_airprintd_with_options(sock_path.clone(), state_dir.clone(), true)
+        .expect("spawn airprintd");
     let client = AirPrintClient::new(sock_path.clone());
     client.ping().expect("ping airprintd");
 
@@ -215,7 +218,31 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
         spool_dir
     );
 
-    // 4. Reject oversized page dimensions safely
+    // 4. Submit a PWG Raster job to verify fixed PWG 5102.4 Table 5 offsets against real CUPS.
+    // CUPS ippeveprinter simulates single-job printing speed and returns 0x0507 (server-error-busy)
+    // briefly while job #1 completes, so retry until the simulated printer is idle again.
+    let mut pwg_ticket = ticket.clone();
+    pwg_ticket.preferred_format = Some("image/pwg-raster".into());
+    let mut pwg_job = None;
+    let mut pwg_err = String::new();
+    for _ in 0..30 {
+        match client.submit_raster_job(target.clone(), pwg_ticket.clone(), &[(page_hdr, &page1)]) {
+            Ok(j) => {
+                pwg_job = Some(j);
+                break;
+            }
+            Err(e) if e.contains("0x0507") => {
+                pwg_err = e;
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => panic!("submit PWG Raster job failed unexpectedly: {e}"),
+        }
+    }
+    let pwg_job = pwg_job.unwrap_or_else(|| panic!("submit PWG Raster job timed out: {pwg_err}"));
+    assert_eq!(pwg_job.document_format, "image/pwg-raster");
+    assert!(pwg_job.remote_job_id.is_some());
+
+    // 5. Reject oversized page dimensions safely
     let bad_hdr = RasterPageHeader {
         width_px: 99_999,
         height_px: 99_999,
@@ -224,6 +251,96 @@ fn end_to_end_probe_and_print_to_real_cups_ippeveprinter() {
         duplex: DuplexMode::OneSided,
     };
     assert!(client.submit_raster_job(target, ticket, &[(bad_hdr, &[])]).is_err());
+
+    daemon.stop();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn enforces_lan_only_ssrf_tofu_overwrite_and_plaintext_downgrade_protection() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "renku-airprint-sec-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let state_dir = tmp_root.join("state");
+    let sock_path = tmp_root.join("airprintd.sock");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Production mode: allow_loopback = false
+    let daemon = spawn_airprintd(sock_path.clone(), state_dir.clone()).expect("spawn airprintd");
+    // Second daemon on same active socket must fail
+    assert!(spawn_airprintd(sock_path.clone(), state_dir.clone()).is_err());
+
+    let client = AirPrintClient::new(sock_path.clone());
+
+    // Loopback & cloud metadata targets must be rejected in production mode
+    for bad_ip in [
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::new(8, 8, 8, 8),
+    ] {
+        let bad_target = PrinterTarget {
+            ip: bad_ip,
+            port: 631,
+            host_header: "evil.local".into(),
+            resource_path: "/ipp/print".into(),
+            use_tls: false,
+            instance_name: None,
+            uuid: None,
+        };
+        assert!(
+            client.probe(bad_target.clone(), true).is_err(),
+            "must reject non-LAN probe to {bad_ip}"
+        );
+        assert!(
+            client
+                .save_printer(SavedPrinter {
+                    id: "evil".into(),
+                    name: "Evil".into(),
+                    model: "Evil".into(),
+                    target: bad_target,
+                    capabilities: None,
+                })
+                .is_err(),
+            "must reject saving non-LAN target {bad_ip}"
+        );
+    }
+
+    // Trust key normalization: "ABC-123" and "urn:uuid:abc-123" map to identical key
+    let t1 = PrinterTarget {
+        ip: Ipv4Addr::new(192, 168, 86, 50),
+        port: 631,
+        host_header: "hp.local".into(),
+        resource_path: "/ipp/print".into(),
+        use_tls: true,
+        instance_name: None,
+        uuid: Some("ABC-123".into()),
+    };
+    let t2 = PrinterTarget {
+        uuid: Some("urn:uuid:abc-123".into()),
+        use_tls: false,
+        ..t1.clone()
+    };
+    assert_eq!(t1.trust_key(), t2.trust_key());
+
+    // Pin a cert, then verify overwrite without replace_existing fails, and plaintext downgrade fails
+    let fp1 = "a".repeat(64);
+    let fp2 = "b".repeat(64);
+    client
+        .trust_certificate(&t1.trust_key(), &fp1)
+        .expect("initial pin");
+    assert!(
+        client.trust_certificate(&t1.trust_key(), &fp2).is_err(),
+        "must reject silent overwrite of existing TOFU pin"
+    );
+    client
+        .trust_certificate_with_replace(&t1.trust_key(), &fp2, true)
+        .expect("explicit replace_existing succeeds");
+
+    // Plaintext downgrade to a pinned printer must be refused before any network connect
+    let err = client.probe(t2, true).expect_err("must refuse plaintext downgrade");
+    assert!(err.contains("pinned TLS"), "unexpected error: {err}");
 
     daemon.stop();
     let _ = std::fs::remove_dir_all(&tmp_root);

@@ -8,7 +8,12 @@
 #include <cstdio>
 #include <limits>
 #include <sstream>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 namespace renku_airprint {
 
@@ -19,18 +24,48 @@ HundredthsMmToPoints(int32_t hundredthsMm)
 }
 
 bool
-ConvertBgraToRgb24(const uint8_t* src, size_t srcBytesPerRow, uint32_t width,
-	uint32_t height, std::vector<uint8_t>& outRgb24)
+ValidateRasterDimensions(uint32_t width, uint32_t height, bool color)
+{
+	if (width == 0 || height == 0 || width > kMaxRasterWidthPx || height > kMaxRasterHeightPx)
+		return false;
+	const size_t bpp = color ? 3u : 1u;
+	const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+	// Also ensure the 4-bpp BGRA intermediate BBitmap stays within reasonable bounds.
+	if (pixels > kMaxRasterPageBytes / 4u)
+		return false;
+	return pixels <= kMaxRasterPageBytes / bpp;
+}
+
+static bool
+CheckBgraSourceBounds(const uint8_t* src, size_t srcBytesPerRow, size_t srcTotalBytes,
+	uint32_t width, uint32_t height)
 {
 	if (src == nullptr || width == 0 || height == 0)
 		return false;
-	const size_t minRowBytes = static_cast<size_t>(width) * 4;
+	if (width > kMaxRasterWidthPx || height > kMaxRasterHeightPx)
+		return false;
+	const size_t minRowBytes = static_cast<size_t>(width) * 4u;
 	if (srcBytesPerRow < minRowBytes)
 		return false;
-	if (width > 12000 || height > 18000)
+	// Overflow-safe check that (height - 1) * srcBytesPerRow + minRowBytes <= srcTotalBytes
+	if (height > 1 && srcBytesPerRow > srcTotalBytes / static_cast<size_t>(height - 1))
 		return false;
+	const size_t lastRowStart = static_cast<size_t>(height - 1) * srcBytesPerRow;
+	if (lastRowStart > srcTotalBytes || srcTotalBytes - lastRowStart < minRowBytes)
+		return false;
+	return true;
+}
 
-	const size_t totalBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+bool
+ConvertBgraToRgb24(const uint8_t* src, size_t srcBytesPerRow, size_t srcTotalBytes,
+	uint32_t width, uint32_t height, std::vector<uint8_t>& outRgb24)
+{
+	if (!ValidateRasterDimensions(width, height, true)
+		|| !CheckBgraSourceBounds(src, srcBytesPerRow, srcTotalBytes, width, height)) {
+		return false;
+	}
+
+	const size_t totalBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
 	outRgb24.resize(totalBytes);
 	uint8_t* dst = outRgb24.data();
 
@@ -49,16 +84,13 @@ ConvertBgraToRgb24(const uint8_t* src, size_t srcBytesPerRow, uint32_t width,
 }
 
 bool
-ConvertBgraToGray8(const uint8_t* src, size_t srcBytesPerRow, uint32_t width,
-	uint32_t height, std::vector<uint8_t>& outGray8)
+ConvertBgraToGray8(const uint8_t* src, size_t srcBytesPerRow, size_t srcTotalBytes,
+	uint32_t width, uint32_t height, std::vector<uint8_t>& outGray8)
 {
-	if (src == nullptr || width == 0 || height == 0)
+	if (!ValidateRasterDimensions(width, height, false)
+		|| !CheckBgraSourceBounds(src, srcBytesPerRow, srcTotalBytes, width, height)) {
 		return false;
-	const size_t minRowBytes = static_cast<size_t>(width) * 4;
-	if (srcBytesPerRow < minRowBytes)
-		return false;
-	if (width > 12000 || height > 18000)
-		return false;
+	}
 
 	const size_t totalBytes = static_cast<size_t>(width) * static_cast<size_t>(height);
 	outGray8.resize(totalBytes);
@@ -165,11 +197,20 @@ WriteAll(int fd, const uint8_t* data, size_t len)
 {
 	size_t written = 0;
 	while (written < len) {
-		ssize_t n = write(fd, data + written, len - written);
+		ssize_t n = send(fd, data + written, len - written, MSG_NOSIGNAL);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			return false;
+			if (errno == ENOTSOCK) {
+				n = write(fd, data + written, len - written);
+				if (n < 0) {
+					if (errno == EINTR)
+						continue;
+					return false;
+				}
+			} else {
+				return false;
+			}
 		}
 		if (n == 0)
 			return false;
