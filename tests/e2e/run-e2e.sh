@@ -103,6 +103,44 @@ case_job_hold_poll_cancel_and_clear() {
   curl -fsS -X POST -H "Content-Type: application/json" -d '{"hold_jobs":false}' "$MOCK_BASE/_mock/config" >/dev/null
 }
 
+case_gui_live_daemon_printers_and_queue() {
+  PRINTER_ID="$(cat /tmp/airprint_e2e_id.txt)"
+  # Ensure live daemon is healthy and populate both a completed and an active job
+  test -S "$AP_SOCK"
+  test "$(/boot/system/apps/AirPrint --ipc-ping)" = "pong"
+  /boot/system/apps/AirPrint --ipc-print-test "$PRINTER_ID" --format application/pdf >/dev/null
+  curl -fsS -X POST -H "Content-Type: application/json" -d '{"hold_jobs":true}' "$MOCK_BASE/_mock/config" >/dev/null
+  LIVE_JOB_OUT="$(/boot/system/apps/AirPrint --ipc-print-test "$PRINTER_ID" --format application/pdf)"
+  LIVE_JOB_ID="$(echo "$LIVE_JOB_OUT" | sed -n 's/.*local_id=\([0-9]*\).*/\1/p')"
+  test -n "$LIVE_JOB_ID"
+  /boot/system/apps/AirPrint --ipc-jobs | grep -q "local_id=${LIVE_JOB_ID}.*state=processing"
+
+  # Launch real AirPrint GUI connected to the live E2E daemon (NO --demo)
+  for spec in \
+    "airprint_live_printers:--light --locale en --tab printers" \
+    "airprint_live_queue:--dark --locale en --tab queue"; do
+    SHOT="${spec%%:*}"
+    FLAGS="${spec#*:}"
+    # shellcheck disable=SC2086
+    RENKU_AIRPRINTD_SOCKET="$AP_SOCK" /boot/system/apps/AirPrint $FLAGS \
+      < /dev/null > "/tmp/${SHOT}.log" 2>&1 &
+    PID=$!
+    e2e_wait_proc "apps/AirPrint" 15
+    sleep 3
+    e2e_screenshot "$SHOT"
+    kill -0 "$PID"
+    e2e_kill_app "apps/AirPrint"
+    wait "$PID" 2>/dev/null || true
+    ! grep -qi "panicked" "/tmp/${SHOT}.log"
+  done
+
+  # Verify daemon stayed healthy and clean up held job before TOFU tests
+  test "$(/boot/system/apps/AirPrint --ipc-ping)" = "pong"
+  /boot/system/apps/AirPrint --ipc-cancel-job "$LIVE_JOB_ID"
+  /boot/system/apps/AirPrint --ipc-clear-jobs
+  curl -fsS -X POST -H "Content-Type: application/json" -d '{"hold_jobs":false}' "$MOCK_BASE/_mock/config" >/dev/null
+}
+
 case_ipps_tofu_pin_and_cert_rotation_rejection() {
   ! /boot/system/apps/AirPrint --ipc-probe "10.0.2.2:${IPPS_PORT}" --tls --uuid e2e-ipps-1 > /tmp/ap_tofu_fail.log 2>&1
   IPPS_ADD="$(/boot/system/apps/AirPrint --ipc-add-printer "10.0.2.2:${IPPS_PORT}" --tls --trust-tofu --uuid e2e-ipps-1)"
@@ -143,6 +181,7 @@ e2e_run "Binaries, C++ Print Add-On & direct IPP 2.0 --probe-ipp" case_binaries_
 e2e_run "Daemon IPC ping, mDNS discover, BFS spool xattrs & restart persistence" case_daemon_ping_discover_spool_and_restart
 e2e_run "Multi-PDL test-page printing (PDF, URF, PWG-Raster mono)" case_multi_pdl_print_jobs
 e2e_run "Live job hold -> poll -> IPP Cancel-Job -> clear_completed_jobs" case_job_hold_poll_cancel_and_clear
+e2e_run "Live GUI connected to renku-airprintd (discovered/saved printers & live queue)" case_gui_live_daemon_printers_and_queue
 e2e_run "IPPS TLS TOFU pinning, cert-rotation mismatch rejection & spool removal" case_ipps_tofu_pin_and_cert_rotation_rejection
 e2e_run "GUI Printers (FR), Queue (EN), TOFU (DE) & Empty (JA) views" case_gui_all_four_modes
 

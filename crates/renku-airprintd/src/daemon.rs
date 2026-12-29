@@ -68,13 +68,31 @@ pub struct AirPrintDaemonHandle {
 }
 
 impl AirPrintDaemonHandle {
-    pub fn stop(mut self) {
+    fn shutdown_inner(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket_path);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    /// Blocks until the IPC accept loop exits cleanly, then removes the Unix socket.
+    pub fn wait(mut self) {
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for AirPrintDaemonHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 

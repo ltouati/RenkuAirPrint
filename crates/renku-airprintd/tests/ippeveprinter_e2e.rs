@@ -349,3 +349,42 @@ fn enforces_lan_only_ssrf_tofu_overwrite_and_plaintext_downgrade_protection() {
     daemon.stop();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn daemon_handle_drop_cleans_socket_and_recovers_from_stale_socket() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "renku-airprint-lifecycle-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let state_dir = tmp_root.join("state");
+    let sock_path = tmp_root.join("airprintd.sock");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Dropping AirPrintDaemonHandle without explicit stop() must still clean up socket
+    {
+        let _daemon = spawn_airprintd(sock_path.clone(), state_dir.clone()).expect("spawn");
+        assert!(sock_path.exists());
+        let client = AirPrintClient::new(sock_path.clone());
+        client.ping().expect("ping alive daemon");
+    }
+    assert!(
+        !sock_path.exists(),
+        "dropping AirPrintDaemonHandle must remove its Unix socket"
+    );
+
+    // Simulate a leftover stale socket file (e.g. after abrupt SIGTERM)
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale");
+    }
+    assert!(sock_path.exists());
+
+    // Restarting daemon must safely unlink the stale socket and accept pings
+    let daemon = spawn_airprintd(sock_path.clone(), state_dir).expect("recover from stale socket");
+    AirPrintClient::new(sock_path.clone())
+        .ping()
+        .expect("ping recovered daemon");
+    daemon.stop();
+    assert!(!sock_path.exists());
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

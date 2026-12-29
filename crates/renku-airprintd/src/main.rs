@@ -7,8 +7,6 @@ use renku_airprintd::daemon::spawn_airprintd;
 use renku_airprintd::ipc::{default_socket_path, default_state_dir};
 use renku_airprintd::log::{default_log_path, log_error, log_info};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 fn main() {
     let mut socket_path = default_socket_path();
@@ -59,10 +57,13 @@ fn main() {
         "airprintd",
         &format!("listening on {}", socket_path.display()),
     );
-    loop {
-        std::thread::sleep(Duration::from_secs(60));
-        if handle.stop_flag.load(Ordering::SeqCst) {
-            break;
-        }
-    }
+    // Under `#![forbid(unsafe_code)]` with `--locked` offline builds (no signal crate
+    // is vendored in Cargo.lock), POSIX SIGTERM/SIGINT use the OS default immediate
+    // termination disposition. All persistent state (`printers.json`, `trust.json`) is
+    // written atomically via temp-file + fsync + rename, and `spawn_airprintd` safely
+    // detects and unlinks any leftover socket file on restart. Blocking directly on the
+    // accept thread keeps the main thread at 0 Hz idle and cleans up the socket whenever
+    // the listener loop terminates.
+    handle.wait();
+    log_info("airprintd", "renku-airprintd stopped cleanly");
 }
