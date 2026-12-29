@@ -271,7 +271,6 @@ pub fn spawn_airprintd_with_options(
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("failed binding airprintd socket {:?}: {e}", socket_path))?;
     let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_loop = Arc::clone(&stop_flag);
@@ -283,6 +282,10 @@ pub fn spawn_airprintd_with_options(
             while !stop_loop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stop_loop.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let mut acquired = false;
                         let mut cur = active_clients.load(Ordering::SeqCst);
                         while cur < MAX_CONCURRENT_CLIENTS {
@@ -314,9 +317,7 @@ pub fn spawn_airprintd_with_options(
                                 handle_client(stream, st);
                             });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
