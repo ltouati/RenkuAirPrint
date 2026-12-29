@@ -243,7 +243,8 @@ jobs:
     with:
       hpkg_artifact: renku-airprint-x86_64-hpkg
       e2e_script: tests/e2e/run-e2e.sh
-      mocks: ipp
+      mocks: ipp,mdns
+      companion_repos: ltouati/RenkuMdns
 
   publish-release:
     name: Tag & Publish GitHub Release
