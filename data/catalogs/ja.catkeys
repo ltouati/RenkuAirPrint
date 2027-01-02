@@ -1,55 +1,79 @@
 1	Japanese	application/x-vnd.RenkuOS-AirPrint	0
-Printers	AirPrint	\t	プリンタ
-Queue	AirPrint	\t	キュー
-Refresh	AirPrint	\t	更新
-Scanning...	AirPrint	\t	検索中...
-Ready	AirPrint	\t	準備完了
-MY PRINTERS	AirPrint	\t	マイプリンタ
-NEARBY AIRPRINT PRINTERS	AirPrint	\t	近くの AIRPRINT プリンタ
-PRINT QUEUE	AirPrint	\t	印刷キュー
-Add	AirPrint	\t	追加
-Added	AirPrint	\t	追加済み
-Test Page	AirPrint	\t	テスト印刷
-Remove	AirPrint	\t	削除
-Trust & Add	AirPrint	\t	信頼して追加
-Cancel	AirPrint	\t	キャンセル
-Encrypted	AirPrint	\t	暗号化
-Color	AirPrint	\t	カラー
-Black & White	AirPrint	\t	白黒
-Two-sided	AirPrint	\t	両面印刷
-Black	AirPrint	\t	ブラック
-Cyan	AirPrint	\t	シアン
-Magenta	AirPrint	\t	マゼンタ
-Yellow	AirPrint	\t	イエロー
-Completed	AirPrint	\t	完了
-Printing	AirPrint	\t	印刷中
-Waiting	AirPrint	\t	待機中
-Canceled	AirPrint	\t	キャンセル済み
-Failed	AirPrint	\t	失敗
-1 page	AirPrint	\t	1 ページ
-pages	AirPrint	\t	ページ
-Trust printer certificate:	AirPrint	\t	プリンタ証明書を信頼しますか:
-Certificate fingerprint	AirPrint	\t	証明書のフィンガープリント
-Scan Again	AirPrint	\t	再検索
-No AirPrint printers added yet.	AirPrint	\t	AirPrint プリンタはまだ追加されていません。
-Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint	\t	プリンタの電源が入り、同じ Wi-Fi ネットワークに接続されているか確認してください。
-Printer removed	AirPrint	\t	プリンタを削除しました
-Print job canceled	AirPrint	\t	印刷ジョブをキャンセルしました
-Saving printer...	AirPrint	\t	プリンタを保存中...
-Connecting to	AirPrint	\t	接続中:
-Sending test page to	AirPrint	\t	テストページを送信中:
-Test page sent	AirPrint	\t	テストページを送信しました
-Test page failed	AirPrint	\t	テストページの送信に失敗しました
-Could not connect to printer	AirPrint	\t	プリンタに接続できませんでした
-Could not save printer	AirPrint	\t	プリンタを保存できませんでした
-Could not remove printer	AirPrint	\t	プリンタを削除できませんでした
-Could not cancel job	AirPrint	\t	ジョブをキャンセルできませんでした
-Scanning local network...	AirPrint	\t	ローカルネットワークを検索中...
-No nearby printers found	AirPrint	\t	プリンタが見つかりません
-nearby printer(s)	AirPrint	\t	台のプリンタが見つかりました
-Verify the printer certificate to finish setup	AirPrint	\t	設定を完了するにはプリンタ証明書を確認してください
-No AirPrint printers added yet. Pick one below.	AirPrint	\t	AirPrint プリンタはまだ追加されていません。下から選択してください。
-Looking for AirPrint printers on your network...	AirPrint	\t	ネットワーク上の AirPrint プリンタを検索中...
-No new printers found on the local network.	AirPrint	\t	ローカルネットワークに新しいプリンタは見つかりませんでした。
-No active or recent print jobs.	AirPrint	\t	アクティブまたは最近の印刷ジョブはありません。
-Clear Completed	AirPrint	\t	完了済みを消去
+AirPrint	AirPrint		AirPrint
+Printers	AirPrint		プリンタ
+Queue	AirPrint		キュー
+Queue ({count})	AirPrint		キュー ({count})
+Refresh	AirPrint		更新
+Scanning...	AirPrint		検索中...
+Ready	AirPrint		準備完了
+MY PRINTERS	AirPrint		マイプリンタ
+NEARBY AIRPRINT PRINTERS	AirPrint		近くの AIRPRINT プリンタ
+PRINT QUEUE	AirPrint		印刷キュー
+Add	AirPrint		追加
+Added	AirPrint		追加済み
+Added {name}	AirPrint		{name} を追加しました
+Add by IP…	AirPrint		IP で追加…
+Add Printer by IP	AirPrint		IP でプリンタを追加
+Enter the IPv4 address of an AirPrint or IPP printer on your network.	AirPrint		ネットワーク上の AirPrint または IPP プリンタの IPv4 アドレスを入力してください。
+IP address	AirPrint		IP アドレス
+Encrypted connection (IPPS)	AirPrint		暗号化接続 (IPPS)
+Enter a valid IPv4 address (for example, 192.168.1.50).	AirPrint		有効な IPv4 アドレスを入力してください (例: 192.168.1.50)。
+Enter a valid port number between 1 and 65535.	AirPrint		1 から 65535 の有効なポート番号を入力してください。
+This printer is already added.	AirPrint		このプリンタは既に追加されています。
+Test Page	AirPrint		テスト印刷
+RenkuOS AirPrint Test Page	AirPrint		RenkuOS AirPrint テストページ
+Remove	AirPrint		削除
+Remove printer?	AirPrint		プリンタを削除しますか？
+Remove "{name}" from RenkuOS? You can add it again later.	AirPrint		「{name}」を RenkuOS から削除しますか？後で再度追加できます。
+Trust & Add	AirPrint		信頼して追加
+Cancel	AirPrint		キャンセル
+Encrypted	AirPrint		暗号化
+Color	AirPrint		カラー
+Black & White	AirPrint		白黒
+Two-sided	AirPrint		両面印刷
+Black	AirPrint		ブラック
+Cyan	AirPrint		シアン
+Magenta	AirPrint		マゼンタ
+Yellow	AirPrint		イエロー
+{label} {percent}%	AirPrint		{label} {percent}%
+Completed	AirPrint		完了
+Printing	AirPrint		印刷中
+Waiting	AirPrint		待機中
+Canceled	AirPrint		キャンセル済み
+Failed	AirPrint		失敗
+1 page	AirPrint		1 ページ
+{count} pages	AirPrint		{count} ページ
+Trust printer certificate: {name}	AirPrint		{name} のプリンタ証明書を信頼しますか:
+Certificate fingerprint	AirPrint		証明書のフィンガープリント
+Scan Again	AirPrint		再検索
+No AirPrint printers added yet.	AirPrint		AirPrint プリンタはまだ追加されていません。
+Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint		プリンタの電源が入り、同じ Wi-Fi ネットワークに接続されているか確認してください。
+Printer removed	AirPrint		プリンタを削除しました
+Print job canceled	AirPrint		印刷ジョブをキャンセルしました
+Completed jobs cleared	AirPrint		完了済みジョブを消去しました
+Saving printer...	AirPrint		プリンタを保存中...
+Connecting to {name}...	AirPrint		{name} に接続中...
+Sending test page to {name}...	AirPrint		{name} にテストページを送信中...
+Test page sent (#{id})	AirPrint		テストページを送信しました (#{id})
+Test page failed	AirPrint		テストページの送信に失敗しました
+Could not connect to printer	AirPrint		プリンタに接続できませんでした
+Could not save printer	AirPrint		プリンタを保存できませんでした
+Could not remove printer	AirPrint		プリンタを削除できませんでした
+Could not cancel job	AirPrint		ジョブをキャンセルできませんでした
+Could not clear completed jobs	AirPrint		完了済みジョブを消去できませんでした
+Print service is not responding. Try refreshing.	AirPrint		印刷サービスが応答していません。更新をお試しください。
+The printer did not respond in time. Check that it is powered on and connected.	AirPrint		プリンタからの応答がタイムアウトしました。電源と接続を確認してください。
+Could not reach the printer on the network.	AirPrint		ネットワーク上のプリンタに接続できませんでした。
+The printer security certificate could not be verified.	AirPrint		プリンタのセキュリティ証明書を確認できませんでした。
+Could not update printer settings on disk.	AirPrint		プリンタ設定をディスクに保存できませんでした。
+The print job is no longer active.	AirPrint		印刷ジョブは既に終了しています。
+Scanning local network...	AirPrint		ローカルネットワークを検索中...
+No nearby printers found	AirPrint		プリンタが見つかりません
+1 nearby printer found	AirPrint		1 台のプリンタが見つかりました
+{count} nearby printers found	AirPrint		{count} 台のプリンタが見つかりました
+Verify the printer certificate to finish setup	AirPrint		設定を完了するにはプリンタ証明書を確認してください
+No AirPrint printers added yet. Pick one below.	AirPrint		AirPrint プリンタはまだ追加されていません。下から選択してください。
+Looking for AirPrint printers on your network...	AirPrint		ネットワーク上の AirPrint プリンタを検索中...
+No new printers found on the local network.	AirPrint		ローカルネットワークに新しいプリンタは見つかりませんでした。
+No active or recent print jobs.	AirPrint		アクティブまたは最近の印刷ジョブはありません。
+Clear Completed	AirPrint		完了済みを消去

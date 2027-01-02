@@ -473,10 +473,11 @@ fn main() -> ExitCode {
             size(px((560.0 * ui_scale).round()), px((475.0 * ui_scale).round())),
             cx,
         );
+        let window_title = catalog.tr("AirPrint").to_string();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("AirPrint".into()),
+                title: Some(window_title.into()),
                 ..Default::default()
             }),
             focus: true,

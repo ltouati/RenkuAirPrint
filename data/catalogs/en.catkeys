@@ -1,55 +1,79 @@
 1	English	application/x-vnd.RenkuOS-AirPrint	0
-Printers	AirPrint	\t	Printers
-Queue	AirPrint	\t	Queue
-Refresh	AirPrint	\t	Refresh
-Scanning...	AirPrint	\t	Scanning...
-Ready	AirPrint	\t	Ready
-MY PRINTERS	AirPrint	\t	MY PRINTERS
-NEARBY AIRPRINT PRINTERS	AirPrint	\t	NEARBY AIRPRINT PRINTERS
-PRINT QUEUE	AirPrint	\t	PRINT QUEUE
-Add	AirPrint	\t	Add
-Added	AirPrint	\t	Added
-Test Page	AirPrint	\t	Test Page
-Remove	AirPrint	\t	Remove
-Trust & Add	AirPrint	\t	Trust & Add
-Cancel	AirPrint	\t	Cancel
-Encrypted	AirPrint	\t	Encrypted
-Color	AirPrint	\t	Color
-Black & White	AirPrint	\t	Black & White
-Two-sided	AirPrint	\t	Two-sided
-Black	AirPrint	\t	Black
-Cyan	AirPrint	\t	Cyan
-Magenta	AirPrint	\t	Magenta
-Yellow	AirPrint	\t	Yellow
-Completed	AirPrint	\t	Completed
-Printing	AirPrint	\t	Printing
-Waiting	AirPrint	\t	Waiting
-Canceled	AirPrint	\t	Canceled
-Failed	AirPrint	\t	Failed
-1 page	AirPrint	\t	1 page
-pages	AirPrint	\t	pages
-Trust printer certificate:	AirPrint	\t	Trust printer certificate:
-Certificate fingerprint	AirPrint	\t	Certificate fingerprint
-Scan Again	AirPrint	\t	Scan Again
-No AirPrint printers added yet.	AirPrint	\t	No AirPrint printers added yet.
-Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint	\t	Make sure your printer is powered on and on the same Wi-Fi network.
-Printer removed	AirPrint	\t	Printer removed
-Print job canceled	AirPrint	\t	Print job canceled
-Saving printer...	AirPrint	\t	Saving printer...
-Connecting to	AirPrint	\t	Connecting to
-Sending test page to	AirPrint	\t	Sending test page to
-Test page sent	AirPrint	\t	Test page sent
-Test page failed	AirPrint	\t	Test page failed
-Could not connect to printer	AirPrint	\t	Could not connect to printer
-Could not save printer	AirPrint	\t	Could not save printer
-Could not remove printer	AirPrint	\t	Could not remove printer
-Could not cancel job	AirPrint	\t	Could not cancel job
-Scanning local network...	AirPrint	\t	Scanning local network...
-No nearby printers found	AirPrint	\t	No nearby printers found
-nearby printer(s)	AirPrint	\t	nearby printer(s)
-Verify the printer certificate to finish setup	AirPrint	\t	Verify the printer certificate to finish setup
-No AirPrint printers added yet. Pick one below.	AirPrint	\t	No AirPrint printers added yet. Pick one below.
-Looking for AirPrint printers on your network...	AirPrint	\t	Looking for AirPrint printers on your network...
-No new printers found on the local network.	AirPrint	\t	No new printers found on the local network.
-No active or recent print jobs.	AirPrint	\t	No active or recent print jobs.
-Clear Completed	AirPrint	\t	Clear Completed
+AirPrint	AirPrint		AirPrint
+Printers	AirPrint		Printers
+Queue	AirPrint		Queue
+Queue ({count})	AirPrint		Queue ({count})
+Refresh	AirPrint		Refresh
+Scanning...	AirPrint		Scanning...
+Ready	AirPrint		Ready
+MY PRINTERS	AirPrint		MY PRINTERS
+NEARBY AIRPRINT PRINTERS	AirPrint		NEARBY AIRPRINT PRINTERS
+PRINT QUEUE	AirPrint		PRINT QUEUE
+Add	AirPrint		Add
+Added	AirPrint		Added
+Added {name}	AirPrint		Added {name}
+Add by IP…	AirPrint		Add by IP…
+Add Printer by IP	AirPrint		Add Printer by IP
+Enter the IPv4 address of an AirPrint or IPP printer on your network.	AirPrint		Enter the IPv4 address of an AirPrint or IPP printer on your network.
+IP address	AirPrint		IP address
+Encrypted connection (IPPS)	AirPrint		Encrypted connection (IPPS)
+Enter a valid IPv4 address (for example, 192.168.1.50).	AirPrint		Enter a valid IPv4 address (for example, 192.168.1.50).
+Enter a valid port number between 1 and 65535.	AirPrint		Enter a valid port number between 1 and 65535.
+This printer is already added.	AirPrint		This printer is already added.
+Test Page	AirPrint		Test Page
+RenkuOS AirPrint Test Page	AirPrint		RenkuOS AirPrint Test Page
+Remove	AirPrint		Remove
+Remove printer?	AirPrint		Remove printer?
+Remove "{name}" from RenkuOS? You can add it again later.	AirPrint		Remove "{name}" from RenkuOS? You can add it again later.
+Trust & Add	AirPrint		Trust & Add
+Cancel	AirPrint		Cancel
+Encrypted	AirPrint		Encrypted
+Color	AirPrint		Color
+Black & White	AirPrint		Black & White
+Two-sided	AirPrint		Two-sided
+Black	AirPrint		Black
+Cyan	AirPrint		Cyan
+Magenta	AirPrint		Magenta
+Yellow	AirPrint		Yellow
+{label} {percent}%	AirPrint		{label} {percent}%
+Completed	AirPrint		Completed
+Printing	AirPrint		Printing
+Waiting	AirPrint		Waiting
+Canceled	AirPrint		Canceled
+Failed	AirPrint		Failed
+1 page	AirPrint		1 page
+{count} pages	AirPrint		{count} pages
+Trust printer certificate: {name}	AirPrint		Trust printer certificate: {name}
+Certificate fingerprint	AirPrint		Certificate fingerprint
+Scan Again	AirPrint		Scan Again
+No AirPrint printers added yet.	AirPrint		No AirPrint printers added yet.
+Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint		Make sure your printer is powered on and on the same Wi-Fi network.
+Printer removed	AirPrint		Printer removed
+Print job canceled	AirPrint		Print job canceled
+Completed jobs cleared	AirPrint		Completed jobs cleared
+Saving printer...	AirPrint		Saving printer...
+Connecting to {name}...	AirPrint		Connecting to {name}...
+Sending test page to {name}...	AirPrint		Sending test page to {name}...
+Test page sent (#{id})	AirPrint		Test page sent (#{id})
+Test page failed	AirPrint		Test page failed
+Could not connect to printer	AirPrint		Could not connect to printer
+Could not save printer	AirPrint		Could not save printer
+Could not remove printer	AirPrint		Could not remove printer
+Could not cancel job	AirPrint		Could not cancel job
+Could not clear completed jobs	AirPrint		Could not clear completed jobs
+Print service is not responding. Try refreshing.	AirPrint		Print service is not responding. Try refreshing.
+The printer did not respond in time. Check that it is powered on and connected.	AirPrint		The printer did not respond in time. Check that it is powered on and connected.
+Could not reach the printer on the network.	AirPrint		Could not reach the printer on the network.
+The printer security certificate could not be verified.	AirPrint		The printer security certificate could not be verified.
+Could not update printer settings on disk.	AirPrint		Could not update printer settings on disk.
+The print job is no longer active.	AirPrint		The print job is no longer active.
+Scanning local network...	AirPrint		Scanning local network...
+No nearby printers found	AirPrint		No nearby printers found
+1 nearby printer found	AirPrint		1 nearby printer found
+{count} nearby printers found	AirPrint		{count} nearby printers found
+Verify the printer certificate to finish setup	AirPrint		Verify the printer certificate to finish setup
+No AirPrint printers added yet. Pick one below.	AirPrint		No AirPrint printers added yet. Pick one below.
+Looking for AirPrint printers on your network...	AirPrint		Looking for AirPrint printers on your network...
+No new printers found on the local network.	AirPrint		No new printers found on the local network.
+No active or recent print jobs.	AirPrint		No active or recent print jobs.
+Clear Completed	AirPrint		Clear Completed

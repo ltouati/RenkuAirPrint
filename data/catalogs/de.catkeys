@@ -1,55 +1,79 @@
 1	German	application/x-vnd.RenkuOS-AirPrint	0
-Printers	AirPrint	\t	Drucker
-Queue	AirPrint	\t	Warteschlange
-Refresh	AirPrint	\t	Aktualisieren
-Scanning...	AirPrint	\t	Suche...
-Ready	AirPrint	\t	Bereit
-MY PRINTERS	AirPrint	\t	MEINE DRUCKER
-NEARBY AIRPRINT PRINTERS	AirPrint	\t	AIRPRINT-DRUCKER IN DER NÄHE
-PRINT QUEUE	AirPrint	\t	DRUCKWARTESCHLANGE
-Add	AirPrint	\t	Hinzufügen
-Added	AirPrint	\t	Hinzugefügt
-Test Page	AirPrint	\t	Testseite
-Remove	AirPrint	\t	Entfernen
-Trust & Add	AirPrint	\t	Vertrauen & Hinzufügen
-Cancel	AirPrint	\t	Abbrechen
-Encrypted	AirPrint	\t	Verschlüsselt
-Color	AirPrint	\t	Farbe
-Black & White	AirPrint	\t	Schwarzweiß
-Two-sided	AirPrint	\t	Beidseitig
-Black	AirPrint	\t	Schwarz
-Cyan	AirPrint	\t	Cyan
-Magenta	AirPrint	\t	Magenta
-Yellow	AirPrint	\t	Gelb
-Completed	AirPrint	\t	Fertig
-Printing	AirPrint	\t	Druckt
-Waiting	AirPrint	\t	Wartet
-Canceled	AirPrint	\t	Abgebrochen
-Failed	AirPrint	\t	Fehlgeschlagen
-1 page	AirPrint	\t	1 Seite
-pages	AirPrint	\t	Seiten
-Trust printer certificate:	AirPrint	\t	Druckerzertifikat vertrauen:
-Certificate fingerprint	AirPrint	\t	Zertifikats-Fingerabdruck
-Scan Again	AirPrint	\t	Erneut suchen
-No AirPrint printers added yet.	AirPrint	\t	Noch keine AirPrint-Drucker hinzugefügt.
-Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint	\t	Stellen Sie sicher, dass der Drucker eingeschaltet und im selben WLAN ist.
-Printer removed	AirPrint	\t	Drucker entfernt
-Print job canceled	AirPrint	\t	Druckauftrag abgebrochen
-Saving printer...	AirPrint	\t	Drucker wird gespeichert...
-Connecting to	AirPrint	\t	Verbindung zu
-Sending test page to	AirPrint	\t	Testseite wird gesendet an
-Test page sent	AirPrint	\t	Testseite gesendet
-Test page failed	AirPrint	\t	Testseite fehlgeschlagen
-Could not connect to printer	AirPrint	\t	Verbindung zum Drucker fehlgeschlagen
-Could not save printer	AirPrint	\t	Drucker konnte nicht gespeichert werden
-Could not remove printer	AirPrint	\t	Drucker konnte nicht entfernt werden
-Could not cancel job	AirPrint	\t	Auftrag konnte nicht abgebrochen werden
-Scanning local network...	AirPrint	\t	Lokales Netzwerk wird durchsucht...
-No nearby printers found	AirPrint	\t	Keine Drucker gefunden
-nearby printer(s)	AirPrint	\t	Drucker gefunden
-Verify the printer certificate to finish setup	AirPrint	\t	Druckerzertifikat prüfen, um abzuschließen
-No AirPrint printers added yet. Pick one below.	AirPrint	\t	Noch keine AirPrint-Drucker hinzugefügt. Wählen Sie unten einen aus.
-Looking for AirPrint printers on your network...	AirPrint	\t	Suche nach AirPrint-Druckern im Netzwerk...
-No new printers found on the local network.	AirPrint	\t	Keine neuen Drucker im lokalen Netzwerk gefunden.
-No active or recent print jobs.	AirPrint	\t	Keine aktiven oder kürzlichen Druckaufträge.
-Clear Completed	AirPrint	\t	Erledigte löschen
+AirPrint	AirPrint		AirPrint
+Printers	AirPrint		Drucker
+Queue	AirPrint		Warteschlange
+Queue ({count})	AirPrint		Warteschlange ({count})
+Refresh	AirPrint		Aktualisieren
+Scanning...	AirPrint		Suche...
+Ready	AirPrint		Bereit
+MY PRINTERS	AirPrint		MEINE DRUCKER
+NEARBY AIRPRINT PRINTERS	AirPrint		AIRPRINT-DRUCKER IN DER NÄHE
+PRINT QUEUE	AirPrint		DRUCKWARTESCHLANGE
+Add	AirPrint		Hinzufügen
+Added	AirPrint		Hinzugefügt
+Added {name}	AirPrint		{name} hinzugefügt
+Add by IP…	AirPrint		Per IP hinzufügen…
+Add Printer by IP	AirPrint		Drucker per IP hinzufügen
+Enter the IPv4 address of an AirPrint or IPP printer on your network.	AirPrint		Geben Sie die IPv4-Adresse eines AirPrint- oder IPP-Druckers im Netzwerk ein.
+IP address	AirPrint		IP-Adresse
+Encrypted connection (IPPS)	AirPrint		Verschlüsselte Verbindung (IPPS)
+Enter a valid IPv4 address (for example, 192.168.1.50).	AirPrint		Geben Sie eine gültige IPv4-Adresse ein (z. B. 192.168.1.50).
+Enter a valid port number between 1 and 65535.	AirPrint		Geben Sie eine gültige Portnummer zwischen 1 und 65535 ein.
+This printer is already added.	AirPrint		Dieser Drucker wurde bereits hinzugefügt.
+Test Page	AirPrint		Testseite
+RenkuOS AirPrint Test Page	AirPrint		RenkuOS AirPrint-Testseite
+Remove	AirPrint		Entfernen
+Remove printer?	AirPrint		Drucker entfernen?
+Remove "{name}" from RenkuOS? You can add it again later.	AirPrint		„{name}“ aus RenkuOS entfernen? Sie können ihn später erneut hinzufügen.
+Trust & Add	AirPrint		Vertrauen & Hinzufügen
+Cancel	AirPrint		Abbrechen
+Encrypted	AirPrint		Verschlüsselt
+Color	AirPrint		Farbe
+Black & White	AirPrint		Schwarzweiß
+Two-sided	AirPrint		Beidseitig
+Black	AirPrint		Schwarz
+Cyan	AirPrint		Cyan
+Magenta	AirPrint		Magenta
+Yellow	AirPrint		Gelb
+{label} {percent}%	AirPrint		{label} {percent} %
+Completed	AirPrint		Fertig
+Printing	AirPrint		Druckt
+Waiting	AirPrint		Wartet
+Canceled	AirPrint		Abgebrochen
+Failed	AirPrint		Fehlgeschlagen
+1 page	AirPrint		1 Seite
+{count} pages	AirPrint		{count} Seiten
+Trust printer certificate: {name}	AirPrint		Druckerzertifikat für {name} vertrauen:
+Certificate fingerprint	AirPrint		Zertifikats-Fingerabdruck
+Scan Again	AirPrint		Erneut suchen
+No AirPrint printers added yet.	AirPrint		Noch keine AirPrint-Drucker hinzugefügt.
+Make sure your printer is powered on and on the same Wi-Fi network.	AirPrint		Stellen Sie sicher, dass der Drucker eingeschaltet und im selben WLAN ist.
+Printer removed	AirPrint		Drucker entfernt
+Print job canceled	AirPrint		Druckauftrag abgebrochen
+Completed jobs cleared	AirPrint		Erledigte Aufträge gelöscht
+Saving printer...	AirPrint		Drucker wird gespeichert...
+Connecting to {name}...	AirPrint		Verbindung zu {name} wird hergestellt...
+Sending test page to {name}...	AirPrint		Testseite wird an {name} gesendet...
+Test page sent (#{id})	AirPrint		Testseite gesendet (#{id})
+Test page failed	AirPrint		Testseite fehlgeschlagen
+Could not connect to printer	AirPrint		Verbindung zum Drucker fehlgeschlagen
+Could not save printer	AirPrint		Drucker konnte nicht gespeichert werden
+Could not remove printer	AirPrint		Drucker konnte nicht entfernt werden
+Could not cancel job	AirPrint		Auftrag konnte nicht abgebrochen werden
+Could not clear completed jobs	AirPrint		Erledigte Aufträge konnten nicht gelöscht werden
+Print service is not responding. Try refreshing.	AirPrint		Der Druckdienst antwortet nicht. Versuchen Sie zu aktualisieren.
+The printer did not respond in time. Check that it is powered on and connected.	AirPrint		Der Drucker hat nicht rechtzeitig geantwortet. Prüfen Sie Strom und Verbindung.
+Could not reach the printer on the network.	AirPrint		Der Drucker ist im Netzwerk nicht erreichbar.
+The printer security certificate could not be verified.	AirPrint		Das Sicherheitszertifikat des Druckers konnte nicht überprüft werden.
+Could not update printer settings on disk.	AirPrint		Druckereinstellungen konnten nicht auf dem Datenträger gespeichert werden.
+The print job is no longer active.	AirPrint		Der Druckauftrag ist nicht mehr aktiv.
+Scanning local network...	AirPrint		Lokales Netzwerk wird durchsucht...
+No nearby printers found	AirPrint		Keine Drucker gefunden
+1 nearby printer found	AirPrint		1 Drucker in der Nähe gefunden
+{count} nearby printers found	AirPrint		{count} Drucker in der Nähe gefunden
+Verify the printer certificate to finish setup	AirPrint		Druckerzertifikat prüfen, um abzuschließen
+No AirPrint printers added yet. Pick one below.	AirPrint		Noch keine AirPrint-Drucker hinzugefügt. Wählen Sie unten einen aus.
+Looking for AirPrint printers on your network...	AirPrint		Suche nach AirPrint-Druckern im Netzwerk...
+No new printers found on the local network.	AirPrint		Keine neuen Drucker im lokalen Netzwerk gefunden.
+No active or recent print jobs.	AirPrint		Keine aktiven oder kürzlichen Druckaufträge.
+Clear Completed	AirPrint		Erledigte löschen
